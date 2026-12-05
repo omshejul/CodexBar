@@ -19,7 +19,6 @@ REPO = Path.home() / "Code/CodexBar"
 STATE = Path.home() / "Library/Application Support/CodexBarUpdater"
 APP = Path("/Applications/CodexBar.app")
 STAGE = APP.parent / ".codexbar-local-updater"
-GUARD = Path.home() / ".codex/bin/automation-usage-allowed"
 UPSTREAM = "https://github.com/steipete/CodexBar.git"
 FORK = "https://github.com/omshejul/CodexBar.git"
 UI_COMMIT = "6faedd7d491a2484c4660041ad9a64b3ab4f9bcc"
@@ -267,11 +266,6 @@ def notify(message):
 
 
 def scheduled():
-    try:
-        if subprocess.run([GUARD, "--quiet"]).returncode != 0:
-            return
-    except OSError:
-        return
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / "updater.lock").open("a") as lock:
         try:

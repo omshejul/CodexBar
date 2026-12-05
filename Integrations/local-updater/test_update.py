@@ -173,12 +173,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(update.info(self.app)["CodexGitCommit"], self.old[:9])
         self.start.assert_called_once()
 
-    def test_usage_gate_skips_without_work(self):
+    def test_scheduled_update_runs_independently_of_codex_quota(self):
         with mock.patch("update.subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as guard, \
                 mock.patch("update.update") as task:
             update.scheduled()
-            guard.assert_called_once_with([update.GUARD, "--quiet"])
-            task.assert_not_called()
+            guard.assert_not_called()
+            task.assert_called_once_with()
 
 
 if __name__ == "__main__":
