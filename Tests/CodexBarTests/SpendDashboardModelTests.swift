@@ -833,7 +833,8 @@ extension SpendDashboardModelTests {
         #expect(!ranking.isPartial)
         #expect(ranking.rows.map(\.model.modelName) == ["claude-sonnet-4-5", "claude-opus-4-5"])
         #expect(ranking.rows.map(\.value) == [2_800_000, 920_000])
-        #expect(ranking.rows.map(\.share) == [2_800_000.0 / 3_720_000, 920_000.0 / 3_720_000])
+        let expectedShares: [Double] = [2_800_000.0 / 3_720_000, 920_000.0 / 3_720_000]
+        #expect(ranking.rows.map(\.share) == expectedShares)
     }
 
     @Test
