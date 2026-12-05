@@ -201,6 +201,7 @@ public struct ProviderMenuBarWindowContext: Sendable {
 public enum ProviderMenuBarWindowResolution: Sendable {
     case unhandled
     case resolved(RateWindow?)
+    case automaticCandidates([RateWindow])
 }
 
 public enum ProviderPlanUtilizationSeries: Sendable, Hashable {
@@ -288,6 +289,8 @@ public struct ProviderMenuCardPresentation: Sendable {
     public let creditsVisibility: ProviderCreditsVisibility
     public let showsCreditsSection: Bool
     public let providerCostIsRequiredUsage: Bool
+    /// Usage items hidden initially and when restoring provider defaults.
+    public let defaultHiddenUsageItemIDs: [String]
     public let usesProviderCostHistoryAsPrimaryDashboard: Bool
     public let supportsInlineTokenCostDashboard: Bool
     /// Codex and Claude local cost dashboards split spend by live Weekly quota windows.
@@ -319,6 +322,7 @@ public struct ProviderMenuCardPresentation: Sendable {
         showsCreditsSection: Bool = true,
         costVisibilityResolver: @escaping CostVisibilityResolver = { _ in true },
         providerCostIsRequiredUsage: Bool = false,
+        defaultHiddenUsageItemIDs: [String] = [],
         usesProviderCostHistoryAsPrimaryDashboard: Bool = false,
         primaryCostHistoryResolver: @escaping PrimaryCostHistoryResolver = { _, tokenSnapshot in tokenSnapshot },
         supportsInlineTokenCostDashboard: Bool = false,
@@ -344,6 +348,7 @@ public struct ProviderMenuCardPresentation: Sendable {
         self.showsCreditsSection = showsCreditsSection
         self.costVisibilityResolver = costVisibilityResolver
         self.providerCostIsRequiredUsage = providerCostIsRequiredUsage
+        self.defaultHiddenUsageItemIDs = defaultHiddenUsageItemIDs
         self.usesProviderCostHistoryAsPrimaryDashboard = usesProviderCostHistoryAsPrimaryDashboard
         self.primaryCostHistoryResolver = primaryCostHistoryResolver
         self.supportsInlineTokenCostDashboard = supportsInlineTokenCostDashboard
@@ -470,6 +475,11 @@ public struct ProviderUsagePresentation: Sendable {
     public let secondarySemanticWindow: ProviderSemanticWindow
     public let menuBarLayoutPrimaryLabel: String?
     public let menuBarLayoutSecondaryLabel: String?
+    public let menuBarBalanceDetailLabels: [String]?
+    /// Menu bar Balance elements read `ProviderCostSnapshot.balance` as the remaining prepaid amount.
+    public let menuBarBalanceUsesPrepaidCost: Bool
+    /// Whether legacy display modes may replace their allowance metric with a balance.
+    public let legacyMenuBarShowsBalance: Bool
     public let requestedMenuBarLaneOrders: [ProviderMenuBarMetric: [ProviderUsageLane]]
     public let automaticSelectionPrioritizesExhaustedWindow: Bool
     public let switcherUsesAutomaticMenuBarWindow: Bool
@@ -499,6 +509,9 @@ public struct ProviderUsagePresentation: Sendable {
         secondarySemanticWindow: ProviderSemanticWindow = .weekly,
         menuBarLayoutPrimaryLabel: String? = nil,
         menuBarLayoutSecondaryLabel: String? = nil,
+        menuBarBalanceDetailLabels: [String]? = nil,
+        menuBarBalanceUsesPrepaidCost: Bool = false,
+        legacyMenuBarShowsBalance: Bool = true,
         requestedMenuBarLaneOrders: [ProviderMenuBarMetric: [ProviderUsageLane]] = [:],
         automaticSelectionPrioritizesExhaustedWindow: Bool = true,
         switcherUsesAutomaticMenuBarWindow: Bool = false,
@@ -529,6 +542,9 @@ public struct ProviderUsagePresentation: Sendable {
         self.secondarySemanticWindow = secondarySemanticWindow
         self.menuBarLayoutPrimaryLabel = menuBarLayoutPrimaryLabel
         self.menuBarLayoutSecondaryLabel = menuBarLayoutSecondaryLabel
+        self.menuBarBalanceDetailLabels = menuBarBalanceDetailLabels
+        self.menuBarBalanceUsesPrepaidCost = menuBarBalanceUsesPrepaidCost
+        self.legacyMenuBarShowsBalance = legacyMenuBarShowsBalance
         self.requestedMenuBarLaneOrders = requestedMenuBarLaneOrders
         self.automaticSelectionPrioritizesExhaustedWindow = automaticSelectionPrioritizesExhaustedWindow
         self.switcherUsesAutomaticMenuBarWindow = switcherUsesAutomaticMenuBarWindow
@@ -594,9 +610,8 @@ public struct ProviderUsagePresentation: Sendable {
             return order
         }
         return switch metric {
-        case .primary: [.primary, .secondary]
-        case .secondary: [.secondary, .primary]
-        case .tertiary: [.primary, .secondary]
+        case .primary, .tertiary: [.primary, .secondary, .tertiary]
+        case .secondary: [.secondary, .primary, .tertiary]
         default: []
         }
     }
@@ -663,12 +678,7 @@ public struct ProviderUsagePresentation: Sendable {
     }
 
     public static func standardSemanticWindows(snapshot: UsageSnapshot) -> ProviderSemanticWindows {
-        let candidates = [snapshot.primary, snapshot.secondary, snapshot.tertiary]
-            + (snapshot.extraRateWindows ?? []).filter(\.usageKnown).map(\.window)
-        let usable = candidates.compactMap { window -> RateWindow? in
-            guard let window, !window.isSyntheticPlaceholder else { return nil }
-            return window
-        }
+        let usable = snapshot.measuredRateWindows
         return ProviderSemanticWindows(
             session: usable.first { window in
                 guard let minutes = window.windowMinutes else { return false }

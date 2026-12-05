@@ -63,10 +63,47 @@ enum PiSessionCostScanner {
         let entryUsages: [String: PiSessionEntryUsage]
         let parsedBytes: Int64
         let sessionID: String?
+        let projectPath: String?
+        let title: String?
         let lastModelContext: PiModelContext?
+        /// Newest in-window assistant row timestamp; nil when no such row has a timestamp.
+        let lastAssistantUnixMs: Int64?
         let isComplete: Bool
         let unsupportedAssistantDayKeys: Set<String>
         let hasUndatedUnsupportedAssistant: Bool
+    }
+
+    /// Session facts carried across tail parses: the first header's id and cwd, and the latest title.
+    private struct SessionMetadata {
+        var sessionID: String?
+        var projectPath: String?
+        var title: String?
+        /// An OMP title line owns the title even when empty, matching the live session parser.
+        var titleSlotSeen = false
+
+        /// Returns whether `object` was a metadata record; such records carry no usage.
+        mutating func apply(type: String, object: [String: Any]) -> Bool {
+            switch type {
+            case "session":
+                self.sessionID = self.sessionID ?? PiSessionCostScanner.sessionIdentifier(from: object)
+                self.projectPath = self.projectPath
+                    ?? CostUsageScanner.normalizedCodexProjectPath(object["cwd"] as? String)
+                if !self.titleSlotSeen, self.title == nil, let headerTitle = object["title"] as? String {
+                    self.title = PiFamilySessionFileParser.sanitizedTitle(headerTitle)
+                }
+            case "title":
+                self.titleSlotSeen = true
+                self.title = (object["title"] as? String).flatMap(PiFamilySessionFileParser.sanitizedTitle)
+            case "session_info":
+                // The latest Pi rename wins; an empty name clears the title.
+                if let name = object["name"] as? String {
+                    self.title = PiFamilySessionFileParser.sanitizedTitle(name)
+                }
+            default:
+                return false
+            }
+            return true
+        }
     }
 
     private struct SessionFileCandidate {
@@ -85,6 +122,7 @@ enum PiSessionCostScanner {
     private struct AssistantIdentity {
         let provider: UsageProvider
         let modelName: String
+        let pricingProvider: UsageProvider?
     }
 
     private struct ModelsDevPricingContext {
@@ -102,7 +140,7 @@ enum PiSessionCostScanner {
 
     static let costScale = 1_000_000_000.0
     /// Bump for Pi-only cost formula changes not represented by the parser or pricing fingerprints.
-    private static let costFormulaVersion = 2
+    private static let costFormulaVersion = 5
     private static let maxLineBytes = 16 * 1024 * 1024
     private static let sessionStartFilenameRegex = try? NSRegularExpression(
         pattern: "^(\\d{4}-\\d{2}-\\d{2})T(\\d{2})-(\\d{2})-(\\d{2})-(\\d{3})Z_")
@@ -132,6 +170,10 @@ enum PiSessionCostScanner {
         /// The scope represented by `report`, which may be the prior cache scope when a
         /// newly requested root set could not be inspected completely.
         let scopeFingerprint: String?
+        /// Pi-only rows that partition `report`; mirror reads leave them empty.
+        var projects: [CostUsageProjectBreakdown] = []
+        var sessions: [CostUsageSessionBreakdown] = []
+        var detailsAreComplete = false
     }
 
     static func loadDailyReportCancellable(
@@ -159,7 +201,7 @@ enum PiSessionCostScanner {
         options: Options = Options(),
         checkCancellation: CostUsageScanner.CancellationCheck?) throws -> DailyReportResult
     {
-        // Provider-specific by design: Pi records only OpenAI Codex and Anthropic sessions with distinct pricing.
+        // Provider-specific by design: Pi exposes native vendor mirrors and its standalone backend history.
         guard provider == .codex || provider == .claude || provider == .pi else {
             return DailyReportResult(
                 report: CostUsageDailyReport(data: [], summary: nil),
@@ -297,16 +339,26 @@ enum PiSessionCostScanner {
             try checkCancellation?()
             PiSessionCostCacheIO.save(cache: cache, cacheRoot: options.cacheRoot, calendar: range.calendar)
         }
-        // Provider-specific by design: the Pi provider aggregates its Codex and Claude-priced local sessions.
+        // Provider-specific by design: Pi aggregates native vendor mirrors and standalone backend sessions.
         let lastScanAt = cache.lastScanUnixMs > 0
             ? Date(timeIntervalSince1970: TimeInterval(cache.lastScanUnixMs) / 1000)
             : nil
         if provider == .pi {
+            let isComplete = scanIsComplete && !self.hasUnsupportedHistory(cache: cache, range: range)
+            let breakdowns = try self.breakdowns(
+                cache: cache,
+                range: range,
+                checkCancellation: checkCancellation)
             return DailyReportResult(
-                report: CostUsageDailyReport.merged([reports.codex, reports.claude], calendar: range.calendar),
-                isComplete: scanIsComplete && !self.hasUnsupportedHistory(cache: cache, range: range),
+                report: reports.pi,
+                isComplete: isComplete,
                 lastScanAt: lastScanAt,
-                scopeFingerprint: cache.sessionRootsFingerprint)
+                scopeFingerprint: cache.sessionRootsFingerprint,
+                projects: breakdowns?.projects ?? [],
+                sessions: breakdowns?.sessions ?? [],
+                // A cache with usage but no session rows cannot partition the total.
+                detailsAreComplete: isComplete && breakdowns != nil
+                    && (reports.pi.data.isEmpty || !cache.sessions.isEmpty))
         }
         return DailyReportResult(
             report: provider == .codex ? reports.codex : reports.claude,
@@ -349,7 +401,7 @@ enum PiSessionCostScanner {
         options: Options? = nil,
         allowEstablishedEmpty: Bool = false) -> CachedDailyReportResult?
     {
-        // Provider-specific by design: cached Pi history is the merged Codex/Claude report above.
+        // Provider-specific by design: cached Pi history includes native mirrors and standalone backend history.
         guard provider == .codex || provider == .claude || provider == .pi else { return nil }
 
         let range = CostUsageScanner.CostUsageDayRange(since: since, until: until, calendar: calendar)
@@ -375,9 +427,9 @@ enum PiSessionCostScanner {
         guard cache.pricingKey == pricingContext.pricingKey else { return nil }
         guard let reports = self.checkedReports(cache: cache, range: range) else { return nil }
         guard provider != .pi || !self.hasUnsupportedHistory(cache: cache, range: range) else { return nil }
-        // Provider-specific by design: the Pi cache's aggregate view merges its fixed Codex and Claude tariffs.
+        // Provider-specific by design: Pi's aggregate includes Bedrock without adding it to native mirrors.
         let report = if provider == .pi {
-            CostUsageDailyReport.merged([reports.codex, reports.claude], calendar: range.calendar)
+            reports.pi
         } else {
             provider == .codex ? reports.codex : reports.claude
         }
@@ -414,7 +466,7 @@ enum PiSessionCostScanner {
                 formulaVersion: Self.costFormulaVersion,
                 parserHash: CodexParserHash.value,
                 modelsDevProviderIDs: CostUsagePricing.codexModelsDevProviderIDs.union(
-                    Set(CostUsagePricing.claudeFirstPartyModelsDevProviderIDs)),
+                    Set(CostUsagePricing.claudeFirstPartyModelsDevProviderIDs + ["amazon-bedrock"])),
                 customPricingFingerprint: customPricingFingerprint))
     }
 
@@ -579,6 +631,8 @@ enum PiSessionCostScanner {
                     ].joined(separator: "\u{1F}")
                 }
             }
+            // Discovery order follows working directories and process contexts; it is not part of the scope.
+            .sorted()
             .joined(separator: "\u{1E}")
     }
 
@@ -777,6 +831,8 @@ enum PiSessionCostScanner {
                 range: context.range,
                 startOffset: cached.parsedBytes,
                 initialSessionID: cached.sessionID,
+                initialProjectPath: cached.projectPath,
+                initialTitle: cached.title,
                 initialModelContext: cached.lastModelContext,
                 pricingContext: context.pricingContext,
                 checkCancellation: context.checkCancellation)
@@ -793,7 +849,11 @@ enum PiSessionCostScanner {
                 parsedBytes: delta.parsedBytes,
                 fileIdentity: fileIdentity,
                 sessionID: delta.sessionID ?? cached.sessionID,
+                projectPath: delta.projectPath,
+                title: delta.title,
                 lastModelContext: delta.lastModelContext,
+                lastAssistantUnixMs: [cached.lastAssistantUnixMs, delta.lastAssistantUnixMs]
+                    .compactMap(\.self).max(),
                 contributions: merged,
                 unkeyedContributions: mergedUnkeyed,
                 entryUsages: mergedEntryUsages,
@@ -817,7 +877,10 @@ enum PiSessionCostScanner {
             parsedBytes: parsed.parsedBytes,
             fileIdentity: fileIdentity,
             sessionID: parsed.sessionID,
+            projectPath: parsed.projectPath,
+            title: parsed.title,
             lastModelContext: parsed.lastModelContext,
+            lastAssistantUnixMs: parsed.lastAssistantUnixMs,
             contributions: parsed.contributions,
             unkeyedContributions: parsed.unkeyedContributions,
             entryUsages: parsed.entryUsages,
@@ -831,18 +894,24 @@ enum PiSessionCostScanner {
         range: CostUsageScanner.CostUsageDayRange,
         startOffset: Int64 = 0,
         initialSessionID: String? = nil,
+        initialProjectPath: String? = nil,
+        initialTitle: String? = nil,
         initialModelContext: PiModelContext? = nil,
         pricingContext: ModelsDevPricingContext? = nil,
         checkCancellation: CostUsageScanner.CancellationCheck? = nil) throws -> ParseResult
     {
         self.sessionParseObserverForTesting?()
-        var sessionID = initialSessionID
+        var metadata = SessionMetadata(
+            sessionID: initialSessionID,
+            projectPath: initialProjectPath,
+            title: initialTitle)
         var currentModelContext = initialModelContext
         var contributions: [String: [String: [String: PiPackedUsage]]] = [:]
         var unkeyedContributions: [String: [String: [String: PiPackedUsage]]] = [:]
         var entryUsages: [String: PiSessionEntryUsage] = [:]
         var unsupportedAssistantDayKeys: Set<String> = []
         var hasUndatedUnsupportedAssistant = false
+        var lastAssistantDate: Date?
         var isComplete = true
 
         func add(
@@ -902,10 +971,7 @@ enum PiSessionCostScanner {
                         }
                         guard let type = object["type"] as? String else { return }
 
-                        if type == "session" {
-                            sessionID = sessionID ?? self.sessionIdentifier(from: object)
-                            return
-                        }
+                        if metadata.apply(type: type, object: object) { return }
 
                         if type == "model_change" {
                             currentModelContext = self.modelContext(from: object)
@@ -919,62 +985,56 @@ enum PiSessionCostScanner {
                             entry: object,
                             message: message,
                             fallback: currentModelContext)
-                        guard let identity else {
-                            let unsupported = if let explicit = self.extractProviderText(
-                                entry: object,
-                                message: message)
+                        let date = self.timestampDate(entry: object, message: message)
+                        if let identity, let date {
+                            let dayKey = CostUsageScanner.CostUsageDayRange.dayKey(
+                                from: date,
+                                calendar: range.calendar)
+                            guard CostUsageScanner.CostUsageDayRange.isInRange(
+                                dayKey: dayKey, since: range.scanSinceKey, until: range.scanUntilKey)
+                            else { return }
+                            lastAssistantDate = max(lastAssistantDate ?? date, date)
+                            if let usage = self.extractUsage(
+                                provider: identity.pricingProvider,
+                                modelName: identity.modelName,
+                                message: message,
+                                pricingDate: date,
+                                pricingContext: pricingContext)
                             {
-                                self.mappedProvider(fromPiProvider: explicit) == nil
-                            } else {
-                                currentModelContext?.isUnsupportedBackend == true
-                            }
-                            guard unsupported else {
-                                isComplete = false
+                                add(
+                                    provider: identity.provider,
+                                    dayKey: dayKey,
+                                    modelName: identity.modelName,
+                                    usage: usage,
+                                    entryID: self.entryIdentifier(from: object))
                                 return
                             }
-                            if let date = self.timestampDate(entry: object, message: message) {
-                                let day = CostUsageScanner.CostUsageDayRange.dayKey(
-                                    from: date,
-                                    calendar: range.calendar)
-                                if CostUsageScanner.CostUsageDayRange.isInRange(
-                                    dayKey: day, since: range.scanSinceKey, until: range.scanUntilKey)
-                                {
-                                    unsupportedAssistantDayKeys.insert(day)
-                                }
-                            } else {
-                                hasUndatedUnsupportedAssistant = true
+                        }
+
+                        // Incomplete unsupported rows affect only standalone history; native failures
+                        // must prevent cache advancement even when their date or model is unknown.
+                        let unsupported = if let identity {
+                            identity.pricingProvider == nil
+                        } else if let explicit = self.extractProviderText(entry: object, message: message) {
+                            self.mappedProvider(fromPiProvider: explicit) == nil
+                        } else {
+                            currentModelContext?.isUnsupportedBackend == true
+                        }
+                        guard unsupported else {
+                            isComplete = false
+                            return
+                        }
+                        if let date {
+                            let day = CostUsageScanner.CostUsageDayRange.dayKey(from: date, calendar: range.calendar)
+                            if CostUsageScanner.CostUsageDayRange.isInRange(
+                                dayKey: day, since: range.scanSinceKey, until: range.scanUntilKey)
+                            {
+                                unsupportedAssistantDayKeys.insert(day)
+                                lastAssistantDate = max(lastAssistantDate ?? date, date)
                             }
-                            return
+                        } else {
+                            hasUndatedUnsupportedAssistant = true
                         }
-                        guard let date = self.timestampDate(entry: object, message: message) else {
-                            // A recognized assistant row without a usable timestamp cannot be
-                            // assigned to a day. Keep the scan incomplete so cache advancement
-                            // never permanently hides its usage.
-                            isComplete = false
-                            return
-                        }
-                        let dayKey = CostUsageScanner.CostUsageDayRange.dayKey(
-                            from: date,
-                            calendar: range.calendar)
-                        guard CostUsageScanner.CostUsageDayRange.isInRange(
-                            dayKey: dayKey, since: range.scanSinceKey, until: range.scanUntilKey)
-                        else { return }
-                        guard let usage = self.extractUsage(
-                            provider: identity.provider,
-                            modelName: identity.modelName,
-                            message: message,
-                            pricingDate: date,
-                            pricingContext: pricingContext)
-                        else {
-                            isComplete = false
-                            return
-                        }
-                        add(
-                            provider: identity.provider,
-                            dayKey: dayKey,
-                            modelName: identity.modelName,
-                            usage: usage,
-                            entryID: self.entryIdentifier(from: object))
                     }
                 })
             // A scan can stop at the last complete newline while an active writer leaves a
@@ -998,8 +1058,11 @@ enum PiSessionCostScanner {
             unkeyedContributions: unkeyedContributions,
             entryUsages: entryUsages,
             parsedBytes: parsedBytes,
-            sessionID: sessionID,
+            sessionID: metadata.sessionID,
+            projectPath: metadata.projectPath,
+            title: metadata.title,
             lastModelContext: currentModelContext,
+            lastAssistantUnixMs: lastAssistantDate.map { Int64($0.timeIntervalSince1970 * 1000) },
             isComplete: isComplete,
             unsupportedAssistantDayKeys: unsupportedAssistantDayKeys,
             hasUndatedUnsupportedAssistant: hasUndatedUnsupportedAssistant)
@@ -1027,50 +1090,65 @@ enum PiSessionCostScanner {
     {
         var seenEntriesBySessionID: [String: Set<String>] = [:]
         var days: [String: [String: [String: PiPackedUsage]]] = [:]
+        var sessions: [String: PiSessionUsage] = [:]
+        var newestMtimeBySessionKey: [String: Int64] = [:]
+        var newestReplyBySessionKey: [String: Int64] = [:]
 
         for file in files {
             try checkCancellation?()
             guard let usage = cache.files[file.url.path] else { continue }
+            // Pi names files `<timestamp>_<uuid>.jsonl`, so a stem cannot collide with a header id.
+            let sessionKey = usage.sessionID ?? file.url.deletingPathExtension().lastPathComponent
+            var session = sessions[sessionKey]
+                ?? PiSessionUsage(lastActivityUnixMs: usage.mtimeUnixMs, contributions: [:])
+            // Metadata follows the most recently modified copy; activity follows the newest reply.
+            if usage.mtimeUnixMs > newestMtimeBySessionKey[sessionKey] ?? .min {
+                newestMtimeBySessionKey[sessionKey] = usage.mtimeUnixMs
+                session.projectPath = usage.projectPath
+                session.projectSlug = usage.projectPath == nil ? Self.piProjectSlug(fileURL: file.url) : nil
+                session.title = usage.title
+            }
+            if let reply = usage.lastAssistantUnixMs {
+                newestReplyBySessionKey[sessionKey] = max(newestReplyBySessionKey[sessionKey] ?? reply, reply)
+            }
+            session.lastActivityUnixMs = newestReplyBySessionKey[sessionKey]
+                ?? newestMtimeBySessionKey[sessionKey]
+                ?? usage.mtimeUnixMs
+            // Sessions receive exactly the deltas the totals receive, so they partition `days`.
+            func apply(_ contributions: [String: [String: [String: PiPackedUsage]]]) -> Bool {
+                self.applyContributions(daysByProvider: &days, contributions: contributions)
+                    && self.applyContributions(daysByProvider: &session.contributions, contributions: contributions)
+            }
+            defer { sessions[sessionKey] = session }
             guard let sessionID = usage.sessionID else {
-                guard self.applyContributions(daysByProvider: &days, contributions: usage.contributions) else {
-                    return false
-                }
+                guard apply(usage.contributions) else { return false }
                 continue
             }
 
-            guard self.applyContributions(daysByProvider: &days, contributions: usage.unkeyedContributions) else {
-                return false
-            }
+            guard apply(usage.unkeyedContributions) else { return false }
 
             var seenEntries = seenEntriesBySessionID[sessionID] ?? []
             for entryID in usage.entryUsages.keys.sorted() where seenEntries.insert(entryID).inserted {
                 guard let entryUsage = usage.entryUsages[entryID] else { continue }
-                guard self.applyEntryUsage(daysByProvider: &days, entryUsage: entryUsage) else { return false }
+                guard apply([
+                    entryUsage.providerRawValue: [entryUsage.dayKey: [entryUsage.modelName: entryUsage.usage]],
+                ]) else { return false }
             }
             seenEntriesBySessionID[sessionID] = seenEntries
         }
         cache.daysByProvider = days
+        cache.sessions = sessions
         return true
     }
 
-    private static func applyEntryUsage(
-        daysByProvider: inout [String: [String: [String: PiPackedUsage]]],
-        entryUsage: PiSessionEntryUsage) -> Bool
-    {
-        let contributions = [
-            entryUsage.providerRawValue: [
-                entryUsage.dayKey: [entryUsage.modelName: entryUsage.usage],
-            ],
-        ]
-        return self.applyContributions(daysByProvider: &daysByProvider, contributions: contributions)
-    }
-
     private static func modelContext(from object: [String: Any]) -> PiModelContext? {
-        guard let providerText = object["provider"] as? String else { return nil }
-        guard let provider = self.mappedProvider(fromPiProvider: providerText) else {
-            return PiModelContext(providerRawValue: "", modelName: "", isUnsupportedBackend: true)
-        }
+        guard let providerText = (object["provider"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return nil }
         let rawModelName = (object["modelId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let provider = self.mappedProvider(fromPiProvider: providerText) else {
+            return PiModelContext(
+                providerRawValue: providerText, modelName: rawModelName, isUnsupportedBackend: true)
+        }
         guard let modelName = self.normalizeModelName(rawModelName, provider: provider) else { return nil }
         return PiModelContext(providerRawValue: provider.rawValue, modelName: modelName)
     }
@@ -1084,40 +1162,22 @@ enum PiSessionCostScanner {
         let explicitProvider = explicitProviderText.flatMap(self.mappedProvider(fromPiProvider:))
         let explicitModelText = self.extractModelText(entry: entry, message: message)
 
-        if explicitProviderText != nil, explicitProvider == nil {
-            return nil
-        }
-
-        if let explicitProvider,
-           let explicitModelText,
-           let explicitModel = self.normalizeModelName(explicitModelText, provider: explicitProvider)
+        if let backend = explicitProviderText ??
+            (fallback?.isUnsupportedBackend == true ? fallback?.providerRawValue : nil),
+            self.mappedProvider(fromPiProvider: backend) == nil
         {
-            return AssistantIdentity(provider: explicitProvider, modelName: explicitModel)
+            let model = explicitModelText ?? (fallback?.providerRawValue == backend ? fallback?.modelName : nil)
+            guard !backend.isEmpty, let model, !model.isEmpty else { return nil }
+            return AssistantIdentity(provider: .pi, modelName: "\(backend)/\(model)", pricingProvider: nil)
         }
 
-        if let explicitProvider,
-           let fallback,
-           fallback.providerRawValue == explicitProvider.rawValue
-        {
-            return AssistantIdentity(provider: explicitProvider, modelName: fallback.modelName)
-        }
-
-        if explicitProviderText == nil,
-           let explicitModelText,
-           let fallbackProvider = fallback.flatMap({ UsageProvider(rawValue: $0.providerRawValue) }),
-           let explicitModel = self.normalizeModelName(explicitModelText, provider: fallbackProvider)
-        {
-            return AssistantIdentity(provider: fallbackProvider, modelName: explicitModel)
-        }
-
-        if explicitProviderText == nil,
-           let fallback,
-           let provider = UsageProvider(rawValue: fallback.providerRawValue)
-        {
-            return AssistantIdentity(provider: provider, modelName: fallback.modelName)
-        }
-
-        return nil
+        guard let provider = explicitProvider ?? fallback.flatMap({ UsageProvider(rawValue: $0.providerRawValue) }),
+              let rawModel = explicitModelText ?? fallback.flatMap({
+                  !$0.isUnsupportedBackend && $0.providerRawValue == provider.rawValue ? $0.modelName : nil
+              }),
+              let model = self.normalizeModelName(rawModel, provider: provider)
+        else { return nil }
+        return AssistantIdentity(provider: provider, modelName: model, pricingProvider: provider)
     }
 
     private static func extractProviderText(entry: [String: Any], message: [String: Any]) -> String? {
@@ -1163,32 +1223,24 @@ enum PiSessionCostScanner {
     }
 
     private static func parseTimestampValue(_ value: Any?) -> Date? {
-        if let number = value as? NSNumber {
+        let raw: Double
+        switch value {
+        case let number as NSNumber:
             // JSON booleans bridge to NSNumber on Darwin; they are not timestamps.
             guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
-            let raw = number.doubleValue
-            guard raw.isFinite else { return nil }
-            if raw > 1_000_000_000_000 {
-                return Date(timeIntervalSince1970: raw / 1000)
-            }
-            return Date(timeIntervalSince1970: raw)
+            raw = number.doubleValue
+        case let string as String:
+            guard let numeric = Double(string) else { return self.parseISO(string) }
+            raw = numeric
+        default:
+            return nil
         }
-
-        if let string = value as? String {
-            if let numeric = Double(string), numeric.isFinite {
-                if numeric > 1_000_000_000_000 {
-                    return Date(timeIntervalSince1970: numeric / 1000)
-                }
-                return Date(timeIntervalSince1970: numeric)
-            }
-            return self.parseISO(string)
-        }
-
-        return nil
+        guard raw.isFinite else { return nil }
+        return Date(timeIntervalSince1970: raw > 1_000_000_000_000 ? raw / 1000 : raw)
     }
 
     private static func extractUsage(
-        provider: UsageProvider,
+        provider: UsageProvider?,
         modelName: String,
         message: [String: Any],
         pricingDate: Date? = nil,
@@ -1222,6 +1274,13 @@ enum PiSessionCostScanner {
                 ?? usage["cache_creation_tokens"]
                 ?? usage["cacheCreationInputTokens"]
                 ?? usage["cache_creation_input_tokens"])
+        let cttl = usage["cttl"] as? [String: Any]
+        // First present spelling wins, including malformed values rejected by the shared reader.
+        let cacheWrite1h = read(
+            usage["cacheWrite1h"]
+                ?? usage["cache_write_1h"]
+                ?? cttl?["ephemeral1h"]
+                ?? cttl?["ephemeral_1h"])
         let output = read(
             usage["output"]
                 ?? usage["outputTokens"]
@@ -1235,22 +1294,23 @@ enum PiSessionCostScanner {
                 ?? usage["tokenCount"]
                 ?? usage["token_count"]
                 ?? usage["tokens"])
-        guard hasCounter, let input, let cacheRead, let cacheWrite, let output, let directTotal,
+        guard hasCounter, let input, let cacheRead, let cacheWrite, let cacheWrite1h,
+              cacheWrite1h <= cacheWrite, let output, let directTotal,
               let derivedTotal = CheckedSum.integers([input, cacheRead, cacheWrite, output])
         else { return nil }
         let totalTokens = max(directTotal, derivedTotal)
 
-        let rawUsage = PiPackedUsage(
+        var rawUsage = PiPackedUsage(
             inputTokens: input,
             cacheReadTokens: cacheRead,
             cacheWriteTokens: cacheWrite,
             outputTokens: output,
             totalTokens: totalTokens)
-        // Pi-compatible JSONL does not record Anthropic cache retention, so use Pi's persisted default tariff.
         let costUSD = totalTokens == derivedTotal ? self.computedCostUSD(
             provider: provider,
             modelName: modelName,
             usage: rawUsage,
+            cacheWrite1h: cacheWrite1h,
             pricingDate: pricingDate,
             pricingContext: pricingContext) : nil
         let costNanos = costUSD.flatMap { value -> Int64? in
@@ -1258,31 +1318,29 @@ enum PiSessionCostScanner {
             return Int64(exactly: (value * self.costScale).rounded())
         }
 
-        return PiPackedUsage(
-            inputTokens: rawUsage.inputTokens,
-            cacheReadTokens: rawUsage.cacheReadTokens,
-            cacheWriteTokens: rawUsage.cacheWriteTokens,
-            outputTokens: rawUsage.outputTokens,
-            totalTokens: rawUsage.totalTokens,
-            costNanos: costNanos ?? 0,
-            costSampleCount: costNanos == nil ? 0 : 1,
-            usageSampleCount: 1)
+        rawUsage.costNanos = costNanos ?? 0
+        rawUsage.costSampleCount = costNanos == nil ? 0 : 1
+        rawUsage.usageSampleCount = 1
+        return rawUsage
     }
 
     private static func computedCostUSD(
-        provider: UsageProvider,
+        provider: UsageProvider?,
         modelName: String,
         usage: PiPackedUsage,
+        cacheWrite1h: Int,
         pricingDate: Date? = nil,
         pricingContext: ModelsDevPricingContext? = nil) -> Double?
     {
-        // Provider-specific by design: Pi pricing delegates to the Codex and Claude tariff calculators.
+        // Unknown backends contribute standalone tokens without borrowing another provider's prices.
+        guard let provider else { return nil }
+        // Provider-specific by design: Pi delegates disjoint token costs to the shared tariff calculators.
         switch provider {
         case .codex:
             // Pi records input, cache reads, and cache writes as disjoint counts. Codex pricing
             // expects cached/write tokens to be subsets of total input, so reconstruct that total
             // here and pass writes separately (1.25x input for GPT-5.6 when rates are known).
-            CostUsagePricing.codexCostUSD(
+            return CostUsagePricing.codexCostUSD(
                 model: modelName,
                 inputTokens: usage.inputTokens + usage.cacheReadTokens + usage.cacheWriteTokens,
                 cachedInputTokens: usage.cacheReadTokens,
@@ -1293,17 +1351,31 @@ enum PiSessionCostScanner {
                 modelsDevCacheRoot: pricingContext?.cacheRoot)
         // Provider-specific by design: Claude uses its own first-party input/cache/output tariff.
         case .claude:
-            CostUsagePricing.claudeCostUSD(
+            return CostUsagePricing.claudeCostUSD(
                 model: modelName,
                 inputTokens: usage.inputTokens,
                 cacheReadInputTokens: usage.cacheReadTokens,
                 cacheCreationInputTokens: usage.cacheWriteTokens,
+                cacheCreationInputTokens1h: cacheWrite1h,
                 outputTokens: usage.outputTokens,
                 pricingDate: pricingDate,
                 modelsDevCatalog: pricingContext?.catalog,
                 modelsDevCacheRoot: pricingContext?.cacheRoot)
+        // Provider-specific by design: Bedrock stays in Pi and must match its full regional catalog ID.
+        case .pi:
+            guard let pricing = pricingContext?.catalog?.pricing(
+                providerID: "amazon-bedrock", modelID: modelName, exactModelID: true)?.pricing
+            else { return nil }
+            return CostUsagePricing.claudeCostUSD(
+                pricing: pricing,
+                tokens: .init(
+                    input: usage.inputTokens,
+                    cacheRead: usage.cacheReadTokens,
+                    cacheCreation: usage.cacheWriteTokens,
+                    cacheCreation1h: cacheWrite1h,
+                    output: usage.outputTokens))
         default:
-            nil
+            return nil
         }
     }
 
@@ -1326,12 +1398,14 @@ enum PiSessionCostScanner {
 
 extension PiSessionCostScanner {
     private static func mappedProvider(fromPiProvider provider: String) -> UsageProvider? {
-        // Provider-specific by design: Pi currently records the Codex and Anthropic integrations it can price.
+        // Provider-specific by design: Pi keeps native mirrors separate from Bedrock-only history.
         switch provider.lowercased() {
         case "openai-codex":
             .codex
         case "anthropic":
             .claude
+        case "amazon-bedrock":
+            .pi
         default:
             nil
         }

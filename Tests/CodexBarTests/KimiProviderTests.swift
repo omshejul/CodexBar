@@ -363,9 +363,9 @@ struct KimiAPIFetchStrategyTests {
         }
         let strategy = KimiAPIFetchStrategy(
             transport: transport,
-            resolveWebAuthToken: { _ in
+            resolveWebCredential: { _ in
                 Issue.record("Cookie source Off must not resolve desktop or browser sessions")
-                return "unexpected-web-token"
+                return KimiWebCredential(token: "unexpected-web-token")
             })
         let context = makeKimiFetchContext(
             sourceMode: .api,
@@ -411,7 +411,7 @@ struct KimiAPIFetchStrategyTests {
         }
         let strategy = KimiAPIFetchStrategy(
             transport: transport,
-            resolveWebAuthToken: { _ in "desktop-token" })
+            resolveWebCredential: { _ in KimiWebCredential(token: "desktop-token") })
         let context = makeKimiFetchContext(
             sourceMode: .api,
             environment: ["KIMI_CODE_API_KEY": "api-token"],
@@ -597,8 +597,8 @@ struct KimiUsageResponseParsingTests {
 
         let response = try JSONDecoder().decode(KimiUsageResponse.self, from: Data(json.utf8))
 
-        #expect(response.usages.count == 1)
-        let usage = response.usages[0]
+        #expect(response.usages?.count == 1)
+        let usage = try #require(response.usages?.first)
         #expect(usage.scope == "FEATURE_CODING")
         #expect(usage.detail.limit == "2048")
         #expect(usage.detail.used == "375")
@@ -633,7 +633,7 @@ struct KimiUsageResponseParsingTests {
         """
 
         let response = try JSONDecoder().decode(KimiUsageResponse.self, from: Data(json.utf8))
-        #expect(response.usages.first?.limits?.isEmpty == true)
+        #expect(response.usages?.first?.limits?.isEmpty == true)
     }
 
     @Test
@@ -656,7 +656,7 @@ struct KimiUsageResponseParsingTests {
         """
 
         let response = try JSONDecoder().decode(KimiUsageResponse.self, from: Data(json.utf8))
-        #expect(response.usages.first?.limits == nil)
+        #expect(response.usages?.first?.limits == nil)
     }
 
     @Test
@@ -916,8 +916,8 @@ struct KimiUsageResponseParsingTests {
         #expect(response.ratelimitCode7d?.resetTime == "2026-07-09T06:56:36.876796734Z")
     }
 
-    @Test
-    func `subscription grace is a total budget for existing usage windows`() async throws {
+    @Test(.timeLimit(.minutes(1)))
+    func `usage windows return while subscription requests ignore cancellation`() async throws {
         let usageJSON = """
         {
           "usages": [
@@ -934,8 +934,9 @@ struct KimiUsageResponseParsingTests {
           ]
         }
         """
-        // Keep the cancellation-ignoring request slower than the scaled wall-clock guard.
-        let subscriptionDelaySeconds = 0.5 * TestTimingBudget.slowdownFactor
+        let subscription = KimiEnrichmentLatch()
+        let hangGuard = subscription.hangGuard()
+        defer { hangGuard.cancel() }
         let transport = ProviderHTTPTransportHandler { request in
             let url = try #require(request.url)
             let response = try #require(HTTPURLResponse(
@@ -944,38 +945,31 @@ struct KimiUsageResponseParsingTests {
                 httpVersion: nil,
                 headerFields: nil))
             if url.path.hasSuffix("/GetUsages") {
-                return await withCheckedContinuation { continuation in
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
-                        continuation.resume(returning: (Data(usageJSON.utf8), response))
-                    }
-                }
+                return (Data(usageJSON.utf8), response)
             }
 
-            return await withCheckedContinuation { continuation in
-                DispatchQueue.global().asyncAfter(deadline: .now() + subscriptionDelaySeconds) {
-                    continuation.resume(returning: (Data("{}".utf8), response))
-                }
-            }
+            await subscription.hold()
+            return (Data("{}".utf8), response)
         }
 
-        let startedAt = ContinuousClock.now
-        let snapshot = try await KimiUsageFetcher.fetchUsage(
-            authToken: "test-token",
-            transport: transport,
-            subscriptionGrace: .milliseconds(20))
-        let elapsed = startedAt.duration(to: .now)
+        let snapshot: KimiUsageSnapshot
+        do {
+            snapshot = try await KimiUsageFetcher.fetchUsage(
+                authToken: "test-token",
+                transport: transport,
+                subscriptionGrace: .milliseconds(20))
+        } catch {
+            await subscription.release()
+            throw error
+        }
+        #expect(await !subscription.released)
+        await subscription.release()
         let usage = snapshot.toUsageSnapshot()
 
         #expect(usage.primary?.usedPercent == 25)
         #expect(usage.primary?.windowMinutes == KimiProviderDescriptor.weeklyWindowMinutes)
         #expect(usage.secondary?.usedPercent == 25)
         #expect(usage.extraRateWindows == nil)
-        #expect(
-            elapsed < TestTimingBudget.scaled(.milliseconds(250)),
-            "Subscription enrichment outlived its total budget: \(elapsed)")
-
-        // Drain the deliberately cancellation-ignoring test request before the test exits.
-        try await Task.sleep(for: TestTimingBudget.scaled(.milliseconds(550)))
     }
 
     @Test
@@ -1122,7 +1116,7 @@ struct KimiUsageResponseParsingTests {
         """
 
         let response = try JSONDecoder().decode(KimiUsageResponse.self, from: Data(json.utf8))
-        let codingUsage = response.usages.first { $0.scope == "FEATURE_CODING" }
+        let codingUsage = response.usages?.first { $0.scope == "FEATURE_CODING" }
         #expect(codingUsage == nil)
     }
 }
@@ -1175,7 +1169,7 @@ struct KimiUsageSnapshotConversionTests {
             used: "375",
             remaining: "1673",
             resetTime: "2026-01-09T15:23:13.373329235Z")
-        let subscriptionBalance = KimiSubscriptionBalance(
+        let subscriptionBalance = KimiCreditBalance(
             feature: "FEATURE_OMNI",
             type: "SUBSCRIPTION",
             amountUsedRatio: 1,
@@ -1219,7 +1213,7 @@ struct KimiUsageSnapshotConversionTests {
             resetTime: "2026-01-09T15:23:13.373329235Z")
         // A live, partially-used balance (not the fully-exhausted 1.0 fixture): amountUsedRatio is a
         // real consumption ratio, so the Monthly window must track it rather than pin to 100%.
-        let subscriptionBalance = KimiSubscriptionBalance(
+        let subscriptionBalance = KimiCreditBalance(
             feature: "FEATURE_OMNI",
             type: "SUBSCRIPTION",
             amountUsedRatio: 0.7716,
@@ -1363,7 +1357,7 @@ struct KimiUsageSnapshotConversionTests {
             let snapshot = KimiUsageSnapshot(
                 weekly: weeklyDetail,
                 rateLimit: nil,
-                subscriptionBalance: KimiSubscriptionBalance(
+                subscriptionBalance: KimiCreditBalance(
                     feature: "FEATURE_OMNI",
                     type: "SUBSCRIPTION",
                     amountUsedRatio: .nan,

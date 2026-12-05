@@ -21,9 +21,23 @@ CodexBar reads the same Keychain item the CLI stores (`ai.meta.dev.credentials` 
 
 Credential precedence: when `providers.meta.access_token` is present inline in the CLI metadata file `~/.config/muse/auth.json`, that token selects the account queried and takes precedence over Keychain. Otherwise CodexBar reads the device-code token from the CLI's Keychain item. An `auth.json` with `"mechanism": "oauth"` but no inline token still counts as a login; the token then comes from Keychain. Override the file path with `MUSE_AUTH_PATH` if needed.
 
-The Keychain item belongs to the Muse CLI, so its access list may not include CodexBar. CodexBar checks that access list without requesting the token. If access would require a prompt or the check cannot complete, refreshes fail promptly without reading the token. This applies to background refreshes, manual app refreshes, and the `codexbar` CLI: CodexBar never prompts Keychain for Muse. Detecting whether a Muse login exists never requests its secret. A Keychain-only item detected as requiring interaction keeps the access diagnostic even when the CLI metadata file is absent.
+The Keychain item belongs to the Muse CLI. CodexBar checks both its application access list and its separate signing-team partition list without requesting the token. Background refreshes, settings refreshes, and the `codexbar` CLI never prompt: if access would require a prompt or the check cannot complete, they stop before reading the token. Detecting whether a Muse login exists never requests its secret.
 
-When a Keychain-only login cannot be read because Keychain access is disabled, the diagnostic names **Disable Keychain access** in **Settings → Advanced**. Inline CLI tokens still work with Keychain access disabled.
+An explicit **Refresh** in the app is the one exception. When a grant is missing, CodexBar first explains the request, then lets macOS ask for the item. This shares the manual action's single interactive Keychain allowance with browser cookie imports. Denying the prompt suppresses further manual prompts for six hours. An inconclusive access check (for example a locked Keychain) does not authorize an interactive read; unlock the login Keychain and refresh again.
+
+**A Keychain-backed `muse login` cannot reliably be read unattended by CodexBar.** The Muse CLI rewrites `ai.meta.dev.credentials` during token refresh and resets its partition list to Meta's signing team. An **Always Allow** grant or an application added in Keychain Access does not prevent that reset. Keychain Access may also fail to save an application grant while that partition restriction is present. CodexBar does not modify the CLI's access controls, and repeating those edits is not a lasting fix.
+
+For unattended refresh, use a file-backed Muse login if your CLI version supports the file credential backend:
+
+```bash
+TBH_CREDENTIAL_BACKEND=file muse login
+```
+
+The file-backend override is discussed in the [Muse CLI's upstream credential-storage issue](https://github.com/meta-models/muse-code-sdk/issues/38). It stores the login token on disk rather than in Keychain; protect `~/.config/muse/auth.json` as a credential file. CodexBar reads an inline `providers.meta.access_token` from that file without Keychain access. Keep the same backend override when running Muse commands that refresh the login. If the file still says `"storage": "keychain"` and has no inline token, it is still a Keychain-backed login. Do not copy the token into an issue or log.
+
+Alternatively, Muse CLI 1.4.13 and later provides `muse usage --json`, which reads its own login and reports allowance without a model turn. You can use that command directly; CodexBar does not currently consume its output as a provider source. Disable Muse Code in CodexBar if you retain a Keychain-backed login and do not want to authorize manual reads.
+
+When CLI metadata points to Keychain and access is disabled, the diagnostic names **Disable Keychain access** in **Settings → Advanced**. Inline CLI tokens still work with Keychain access disabled.
 
 ## Data shown
 
@@ -45,19 +59,20 @@ An active subscription whose mint response omits `subs_usage` or returns it as `
 
 When `subs_usage` is missing, CodexBar can read the subscription quota of one `dev.meta.ai` team that you choose, using your browser session for `dev.meta.ai` (the `llama_dev_sess` cookie). A session can see more than one team, and nothing in the responses links a team to the CLI login, so CodexBar never picks a team for you.
 
-1. `GET https://dev.meta.ai/api/auth/me`. The session email must match the CLI login email, or CodexBar ignores the browser session.
+1. `GET https://dev.meta.ai/api/auth/me`. The session email must match the CLI login email, or CodexBar ignores the browser session. If `email` is blank, CodexBar needs the session's `userId` and checks step 3 instead.
 2. `GET https://dev.meta.ai/api/portal/teams`. The selected **Browser team** must be in this list, or no quota is read.
-3. `GET https://dev.meta.ai/api/portal/teams/{team_id}/subscription-quota` for the selected team only. Its `tier` must equal the plan in the login response (`subs_tier_name`), or the quota is ignored.
+3. Only when the session email is blank: `GET https://dev.meta.ai/api/portal/teams/{team_id}/members` for the selected team, or for the first listed team when no visible team is selected. The member whose `user_id` equals the session `userId` must have the CLI login email. Otherwise CodexBar ignores the browser session and lists no teams. A `403` on this list also ignores the session, but CodexBar keeps the stored cookie because the response does not mean the session expired.
+4. `GET https://dev.meta.ai/api/portal/teams/{team_id}/subscription-quota` for the selected team only. Its `tier` must equal the plan in the login response (`subs_tier_name`), or the quota is ignored.
 
 Usage is `used / limit` for the 5-hour and weekly weighted limits. An idle 5-hour window with zero reported usage, or one whose valid reset time has passed, shows 0% with no reset time. A malformed reset, or nonzero usage without a reset, withholds the browser reading rather than inventing an idle window. If the weekly reset time has passed, or a limit is zero or missing, CodexBar shows no browser-team reading at all. The menu shows the values in a **Browser team quota (dev.meta.ai)** section with the team name, the source label becomes `oauth+web`, and the snapshot confidence is `estimated`, because the link between the team and the CLI login is your choice, not something Meta reports. The device-code token is sent only to `api.meta.ai`; `dev.meta.ai` requests carry only the browser cookie.
 
 Setup, in **Settings → Providers → Muse Code**:
 
-1. Set **Cookie source**. It is **Off** by default, so CodexBar reads no browser data until you choose a source. **Automatic** imports the cookie from Chrome or Firefox; **Manual** uses a pasted Cookie header or cURL capture from `dev.meta.ai`.
+1. Set **Cookie source**. It is **Off** by default, so CodexBar reads no browser data until you choose a source. **Automatic** imports the cookie in the shared supported-browser order; **Manual** uses a pasted Cookie header or cURL capture from `dev.meta.ai`.
 2. Refresh Muse Code. When the login omits `subs_usage`, **Browser team** lists the teams the session can see, with their IDs. It starts at **Choose a team…** and never selects the first team automatically. The same list appears in the Muse menu.
 3. Choose the team whose web quota you want to display, then refresh. A saved team that is no longer visible stays marked unavailable; CodexBar never switches to another team for you.
 
-Automatic mode tries later browser sessions when the first session is expired or belongs to another account. The fallback makes at most five web requests per refresh; Manual uses only the pasted session.
+Automatic mode tries later browser sessions when the first session is expired or belongs to another account. Sessions with a blank email go last, after every session whose email matches the login, because their membership check costs one more request. The fallback makes at most five web requests per refresh; Manual uses only the pasted session. If membership is unavailable or no session can be verified within that budget, CodexBar keeps the login response and shows no browser-team quota.
 
 In `~/.codexbar/config.json`, the team ID is the Muse entry's `workspaceID`:
 

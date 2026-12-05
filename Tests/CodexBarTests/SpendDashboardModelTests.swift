@@ -75,6 +75,7 @@ struct SpendDashboardModelTests {
             .vertexai,
             .openai,
             .mistral,
+            .deepseek,
             .bedrock,
             .cursor,
             .grok,
@@ -280,7 +281,6 @@ struct SpendDashboardModelTests {
         #expect(group.models.map(\.provider) == [.claude])
         #expect(group.models.map(\.modelName) == ["test-model"])
         #expect(group.models.map(\.totalCost) == [4])
-        #expect(spendDashboardModelHistoryPresentation(group) == .partial)
         CodexBarLocalizationOverride.$appLanguage.withValue("en") {
             #expect(spendDashboardGroupTokenText(group).hasPrefix("~"))
             #expect(spendDashboardHistoryCaption(group, requestedDays: 7).contains("Partial estimate"))
@@ -306,7 +306,6 @@ struct SpendDashboardModelTests {
         #expect(group.totalTokens == nil)
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(group) == .unavailable)
     }
 
     @Test
@@ -706,7 +705,6 @@ struct SpendDashboardModelTests {
         #expect(group.providers.first?.totalCost == nil)
         #expect(group.models.map(\.modelName) == ["test-model"])
         #expect(group.models.map(\.totalCost) == [nil])
-        #expect(spendDashboardModelHistoryPresentation(group) == .partial)
     }
 
     @Test(CodexCredentialFixtures())
@@ -814,7 +812,77 @@ extension SpendDashboardModelTests {
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.map(\.modelName) == ["gpt-5.2-codex"])
         #expect(group.models.map(\.totalCost) == [2])
-        #expect(spendDashboardModelHistoryPresentation(group) == .partial)
+    }
+
+    @Test
+    func `models lens ranks fully attributed unpriced Claude currency group by tokens`() throws {
+        let claude = SpendDashboardModel.ProviderInput(
+            provider: .claude,
+            displayName: "Claude",
+            snapshot: Self.snapshot(currency: "USD", entries: [
+                Self.entry(day: "2026-07-15", cost: nil, tokens: 2_800_000, model: "claude-sonnet-4-5"),
+                Self.entry(day: "2026-07-16", cost: nil, tokens: 920_000, model: "claude-opus-4-5"),
+            ]))
+        let group = try #require(Self.model(inputs: [claude], requestedDays: 7).groups.first)
+        let ranking = try #require(SpendModelRanking.make(group))
+
+        #expect(group.currencyCode == "USD")
+        #expect(group.totalCost == nil)
+        #expect(group.modelHistoryCompleteness == .incomplete) // Pricing is still incomplete.
+        #expect(ranking.basis == .tokens)
+        #expect(!ranking.isPartial)
+        #expect(ranking.rows.map(\.model.modelName) == ["claude-sonnet-4-5", "claude-opus-4-5"])
+        #expect(ranking.rows.map(\.value) == [2_800_000, 920_000])
+        #expect(ranking.rows.map(\.share) == [2_800_000.0 / 3_720_000, 920_000.0 / 3_720_000])
+    }
+
+    @Test
+    func `models lens withholds token shares for unattributed currency group history`() throws {
+        let named = SpendDashboardModel.ProviderInput(
+            id: "named",
+            provider: .codex,
+            displayName: "Codex",
+            snapshot: Self.snapshot(currency: "USD", entries: [
+                Self.entry(day: "2026-07-15", cost: nil, tokens: 40, model: "example-unpriced-model"),
+            ]))
+        let unattributed = SpendDashboardModel.ProviderInput(
+            id: "unattributed",
+            provider: .codex,
+            displayName: "Codex",
+            snapshot: Self.snapshot(currency: "USD", entries: [
+                Self.entry(day: "2026-07-16", cost: 3, tokens: 60, model: nil),
+            ]))
+        let group = try #require(Self.model(inputs: [named, unattributed], requestedDays: 7).groups.first)
+        let ranking = try #require(SpendModelRanking.make(group))
+
+        #expect(group.totalTokens == 100)
+        #expect(ranking.basis == .tokens)
+        #expect(ranking.isPartial)
+        #expect(ranking.rows.map(\.value) == [40])
+        #expect(ranking.rows.allSatisfy { $0.share == nil })
+    }
+
+    @Test
+    func `models lens withholds shares when model history is partial`() throws {
+        let codex = SpendDashboardModel.ProviderInput(
+            provider: .codex,
+            displayName: "Codex",
+            snapshot: Self.snapshot(
+                currency: "USD",
+                entries: [
+                    Self.entry(day: "2026-07-15", cost: 2, model: "gpt-5.2-codex"),
+                    Self.entry(day: "2026-07-16", cost: 3, model: nil),
+                ]))
+        let group = try #require(Self.model(
+            inputs: [codex],
+            requestedDays: 7).groups.first)
+        let ranking = try #require(SpendModelRanking.make(group))
+
+        // $3 of the $5 has no model, so the one named model must not claim 100%.
+        #expect(ranking.isPartial)
+        #expect(ranking.rows.map(\.model.modelName) == ["gpt-5.2-codex"])
+        #expect(ranking.rows.allSatisfy { $0.share == nil })
+        #expect(ranking.rows.map(\.value) == [2])
     }
 
     @Test
@@ -842,7 +910,6 @@ extension SpendDashboardModelTests {
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.first(where: { $0.modelName == "example-priced-codex-model" })?.totalCost == 2)
         #expect(group.models.first(where: { $0.modelName == "codex-auto-review" })?.totalCost == nil)
-        #expect(spendDashboardModelHistoryPresentation(group) == .partial)
     }
 
     @Test
@@ -868,7 +935,6 @@ extension SpendDashboardModelTests {
         #expect(group.totalCost == 2)
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(group) == .unavailable)
     }
 
     @Test
@@ -913,7 +979,6 @@ extension SpendDashboardModelTests {
         #expect(group.totalTokens == 20)
         #expect(group.modelHistoryCompleteness == .incomplete)
         #expect(group.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(group) == .unavailable)
     }
 
     @Test
@@ -949,21 +1014,18 @@ extension SpendDashboardModelTests {
         #expect(unpricedGroup.totalCost == nil)
         #expect(unpricedGroup.modelHistoryCompleteness == .incomplete)
         #expect(unpricedGroup.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(unpricedGroup) == .unavailable)
 
         let emptyGroup = try #require(empty.groups.first)
         #expect(emptyGroup.totalCost == 0)
         #expect(emptyGroup.totalTokens == 0)
         #expect(emptyGroup.modelHistoryCompleteness == .complete)
         #expect(emptyGroup.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(emptyGroup) == .empty)
 
         let knownZeroGroup = try #require(knownZero.groups.first)
         #expect(knownZeroGroup.totalCost == 0)
         #expect(knownZeroGroup.totalTokens == 0)
         #expect(knownZeroGroup.modelHistoryCompleteness == .complete)
         #expect(knownZeroGroup.models.isEmpty)
-        #expect(spendDashboardModelHistoryPresentation(knownZeroGroup) == .empty)
     }
 
     @Test
@@ -1021,7 +1083,7 @@ extension SpendDashboardModelTests {
         #expect(group.tokenMix.outputTokens == 2)
         #expect(group.tokenMix.cacheReadTokens == nil)
         #expect(group.tokenMix.reasoningTokens == 3)
-        #expect(group.displayedModels.count == 1)
+        #expect(group.models.count == 1)
         #expect(group.sessions.count == 1)
         #expect(group.provenance == .listPriceEstimate)
     }
@@ -1225,7 +1287,8 @@ extension SpendDashboardModelTests {
             calendar: calendar,
             selectedDay: calendar.startOfDay(for: now))
         #expect(selected.groups[0].hourlyPoints.count == 2)
-        #expect(selected.groups[0].hourlyChartDomain?.lowerBound == calendar.startOfDay(for: now))
+        let chart = SpendTrendChartModel(group: selected.groups[0], section: .hourly, day: nil)
+        #expect(chart.domain.lowerBound == calendar.startOfDay(for: now))
         #expect(combined.groups[0].timeZone == calendar.timeZone)
     }
 }
@@ -1267,6 +1330,56 @@ extension SpendDashboardModelTests {
         #expect(group.projects[1].rank == 2)
         #expect(group.projects[1].totalCost == 10)
         #expect(group.projects[1].totalTokens == 10)
+    }
+
+    @Test
+    func `same named projects keep distinct paths and row identities`() throws {
+        let projects = [
+            Self.project(
+                name: "work",
+                days: [("2026-07-15", 20)],
+                path: "/first/work"),
+            Self.project(
+                name: "work",
+                days: [("2026-07-15", 5)],
+                path: "/second/work"),
+            Self.project(
+                name: "Renamed",
+                days: [("2026-07-16", 3)],
+                path: "/first/work"),
+        ]
+        let input = SpendDashboardModel.ProviderInput(
+            id: "codex-a",
+            provider: .codex,
+            displayName: "Codex",
+            snapshot: Self.snapshot(
+                currency: "USD",
+                entries: [
+                    Self.entry(
+                        day: "2026-07-15",
+                        cost: 25),
+                    Self.entry(
+                        day: "2026-07-16",
+                        cost: 3),
+                ],
+                projects: projects))
+        let rows = try #require(Self.model(inputs: [input]).groups.first).projects
+        #expect(rows.count == 2)
+        #expect(Set(rows.map(\.id)).count == 2)
+        #expect(rows.map(\.path) == ["/first/work", "/second/work"])
+        #expect(rows.map(\.totalCost) == [23, 5])
+        #expect(rows.map(\.totalTokens) == [20, 10])
+
+        let renamed = SpendDashboardModel.ProjectRow(
+            rank: 1,
+            provider: .codex,
+            providerName: "Codex",
+            sourceID: "codex-a",
+            projectName: "New name",
+            path: "/first/work",
+            totalTokens: 20,
+            totalCost: 23)
+        #expect(rows[0].id == renamed.id)
     }
 
     @Test
@@ -1320,7 +1433,7 @@ extension SpendDashboardModelTests {
         let group = try #require(model.groups.first)
         #expect(group.projects.count == 2)
         #expect(group.projects.map(\.totalCost) == [7, 5])
-        #expect(Set(group.projects.map(\.id)) == ["codex-a:shared", "codex-b:shared"])
+        #expect(Set(group.projects.map(\.id)) == ["codex-a:path:/tmp/shared", "codex-b:path:/tmp/shared"])
         #expect(group.projects[0].providerName == "Codex · #2")
     }
 
@@ -1380,11 +1493,12 @@ extension SpendDashboardModelTests {
     private static func project(
         name: String,
         days: [(String, Double?)],
-        tokens: Int? = 10) -> CostUsageProjectBreakdown
+        tokens: Int? = 10,
+        path: String? = nil) -> CostUsageProjectBreakdown
     {
         CostUsageProjectBreakdown(
             name: name,
-            path: "/tmp/\(name)",
+            path: path ?? "/tmp/\(name)",
             totalTokens: nil,
             totalCostUSD: nil,
             daily: days.map { day, cost in

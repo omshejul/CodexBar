@@ -286,6 +286,41 @@ struct SyncModelTests {
     }
 
     @Test
+    func `tcr slot keyed snapshot retires the leftover email keyed CloudKit record`() throws {
+        let tcr = Self.snapshot(
+            provider: .claude,
+            loginMethod: ClaudeSwapAccountSource.tcr.label,
+            accountID: "tcr:2",
+            email: "Owner@Example.com")
+        let emailKey = AccountSnapshotSyncPayload.accountKey(for: "owner@example.com")
+        let predecessor = try #require(tcr.emailKeyedPredecessorRecordName())
+
+        #expect(predecessor == "snap-claude-\(emailKey)-device-id")
+        #expect(tcr.recordName != predecessor)
+        #expect(
+            AccountSnapshotSyncPayload.obsoleteEmailKeyedRecordNames(
+                liveSnapshots: [tcr],
+                knownRecordNames: [predecessor]) == [predecessor])
+    }
+
+    @Test
+    func `a slot key whose prefix disagrees with its source names no predecessor`() {
+        let mixed = Self.snapshot(
+            provider: .claude,
+            loginMethod: ClaudeSwapAccountSource.tcr.label,
+            accountID: "claude-swap:2",
+            email: "owner@example.com")
+        let unknown = Self.snapshot(
+            provider: .claude,
+            loginMethod: "some-future-tool",
+            accountID: "some-future-tool:2",
+            email: "owner@example.com")
+
+        #expect(mixed.emailKeyedPredecessorRecordName() == nil)
+        #expect(unknown.emailKeyedPredecessorRecordName() == nil)
+    }
+
+    @Test
     func `email keyed snapshot has no CloudKit predecessor`() {
         let payload = Self.claudeSnapshot(accountID: "owner@example.com", email: "owner@example.com")
 
@@ -776,20 +811,22 @@ struct CloudSyncSnapshotMigrationSaveThenDeleteTests {
     }
 
     @Test
-    func `delayed delete retries do not resume on a replacement sync engine`() {
+    func `events and retries do not resume on a retired sync engine`() {
         let original = NSObject()
         #expect(
-            CloudSyncSnapshotMigration.shouldResumeDelayedRetry(
+            CloudSyncLifecycle.isCurrentEngine(
                 originatingEngine: ObjectIdentifier(original),
                 currentEngine: ObjectIdentifier(original)))
         #expect(
-            !CloudSyncSnapshotMigration.shouldResumeDelayedRetry(
+            !CloudSyncLifecycle.isCurrentEngine(
                 originatingEngine: ObjectIdentifier(original),
                 currentEngine: ObjectIdentifier(NSObject())))
         #expect(
-            !CloudSyncSnapshotMigration.shouldResumeDelayedRetry(
+            !CloudSyncLifecycle.isCurrentEngine(
                 originatingEngine: ObjectIdentifier(original),
                 currentEngine: nil))
+        #expect(!CloudSyncLifecycle.isCurrentEngine(originatingEngine: nil, currentEngine: ObjectIdentifier(original)))
+        #expect(!CloudSyncLifecycle.isCurrentEngine(originatingEngine: nil, currentEngine: nil))
     }
 
     private static func cloudKitError(_ code: CKError.Code, retryAfter: TimeInterval? = nil) -> CKError {

@@ -1,4 +1,11 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 extension CostUsageScanner {
     static func loadDailyReportCancellable(
@@ -34,19 +41,29 @@ extension CostUsageScanner {
             checkCancellation: checkCancellation)
     }
 
-    // MARK: - Claude
-
-    private struct ClaudeTokens {
-        let input: Int
-        let cacheRead: Int
-        let cacheCreate: Int
-        let cacheCreate1h: Int
-        let output: Int
-        let costNanos: Int
-        let costPriced: Bool
+    /// Native Claude daily report plus per-project and per-session projections of the same reconciled rows.
+    static func loadClaudeReportProjectionsCancellable(
+        since: Date,
+        until: Date,
+        now: Date = Date(),
+        options: Options = Options(),
+        reportContext: CostUsageReportContext?,
+        checkCancellation: CancellationCheck?) throws -> ClaudeReportProjections
+    {
+        try checkCancellation?()
+        return try self.loadClaudeReport(
+            provider: .claude,
+            range: CostUsageDayRange(since: since, until: until, calendar: options.calendar),
+            now: now,
+            options: options,
+            reportContext: reportContext,
+            includeBreakdowns: true,
+            checkCancellation: checkCancellation)
     }
 
-    private struct ClaudeDayModelKey: Hashable {
+    // MARK: - Claude
+
+    struct ClaudeDayModelKey: Hashable {
         let day: String
         let model: String
     }
@@ -112,54 +129,29 @@ extension CostUsageScanner {
             workingDirectory: workingDirectory)
     }
 
-    static func parseClaudeFile(
-        fileURL: URL,
-        range: CostUsageDayRange,
-        providerFilter: ClaudeLogProviderFilter,
-        startOffset: Int64 = 0,
-        modelsDevCatalog: ModelsDevCatalog? = nil,
-        modelsDevCacheRoot: URL? = nil) -> ClaudeParseResult
-    {
-        let pricingResolver = modelsDevCatalog.map { CostUsagePricing.ClaudeResolver(catalog: $0) }
-            ?? CostUsagePricing.ClaudeResolver(now: Date(), cacheRoot: modelsDevCacheRoot)
-        return (
-            try? self.parseClaudeFileCancellable(
-                fileURL: fileURL,
-                range: range,
-                providerFilter: providerFilter,
-                startOffset: startOffset,
-                pricingResolver: pricingResolver,
-                checkCancellation: nil)) ?? ClaudeParseResult(rows: [], parsedBytes: startOffset)
-    }
-
     static func parseClaudeFileCancellable(
         fileURL: URL,
         range: CostUsageDayRange,
         providerFilter: ClaudeLogProviderFilter,
         startOffset: Int64 = 0,
         pricingResolver: CostUsagePricing.ClaudeResolver,
+        recordDay: ((String) -> Void)? = nil,
+        projectPaths: ClaudeSessionProjectPaths? = nil,
         checkCancellation: CancellationCheck? = nil) throws -> ClaudeParseResult
     {
         func toInt(_ v: Any?) -> Int {
-            if let n = v as? NSNumber {
-                return n.intValue
-            }
-            return 0
+            (v as? NSNumber)?.intValue ?? 0
         }
 
         func toBool(_ value: Any?) -> Bool {
-            if let bool = value as? Bool {
-                return bool
-            }
-            if let number = value as? NSNumber {
-                return number.boolValue
-            }
-            return false
+            (value as? Bool) ?? (value as? NSNumber)?.boolValue ?? false
         }
 
+        let rowStrings = CostUsageRowStringPool()
         let pathRole = Self.claudePathRole(fileURL: fileURL)
         var keyedRows: [ClaudeRowKey: ClaudeUsageRow] = [:]
         var unkeyedRows: [ClaudeUsageRow] = []
+        let fallbackSessionKey = Self.claudeFallbackSessionKey(filePath: fileURL.path)
 
         let maxLineBytes = 512 * 1024
         // Keep the full line so usage at the tail isn't dropped on large tool outputs.
@@ -179,22 +171,50 @@ extension CostUsageScanner {
                     guard !line.wasTruncated else { return }
                     guard line.bytes.containsAscii(#""type":"assistant""#) else { return }
                     guard line.bytes.containsAscii(#""usage""#) else { return }
+                    let couldContainMetadata = providerFilter != .all && Self.couldContainVertexAIMetadata(line.bytes)
+                    if providerFilter == .vertexAIOnly, !couldContainMetadata,
+                       !line.bytes.containsAscii("@"), !line.bytes.containsAscii("_vrtx_")
+                    { return }
 
                     autoreleasepool {
+                        #if DEBUG
+                        recordClaudeScanWork(.claudeLineDecode)
+                        #endif
                         guard
                             let obj = try? ClaudeJSONObject.decode(line.bytes),
                             let type = obj["type"] as? String,
                             type == "assistant"
                         else { return }
                         let message = obj.dictionary("message")
-                        guard Self.matchesClaudeProviderFilter(obj: obj, message: message, filter: providerFilter)
-                        else { return }
+                        if providerFilter != .all {
+                            let isVertex = Self.isVertexAIUsageEntry(
+                                obj: obj, message: message, scanMetadata: couldContainMetadata)
+                            if isVertex != (providerFilter == .vertexAIOnly) { return }
+                        }
+                        let sessionId = obj["sessionId"] as? String
+                            ?? obj["session_id"] as? String
+                            ?? obj.dictionary("metadata")?["sessionId"] as? String
+                            ?? message?.dictionary("metadata")?["sessionId"] as? String
+                        // Known sessions keep their first cwd, so their later lines skip the cwd lookup.
+                        if let projectPaths,
+                           case let sessionKey = Self.claudeSessionKey(sessionId) ?? fallbackSessionKey,
+                           projectPaths.bySession[sessionKey] == nil,
+                           let cwd = Self.claudeTrimmedNonEmpty(obj["cwd"] as? String)
+                        {
+                            projectPaths.bySession[sessionKey] = cwd
+                        }
 
                         guard let tsText = obj["timestamp"] as? String,
                               let parsedTimestamp = Self.claudeTimestampAndDayKey(tsText, calendar: range.calendar)
                         else { return }
                         let timestamp = parsedTimestamp.date
                         let dayKey = parsedTimestamp.dayKey
+                        recordDay?(dayKey)
+                        guard CostUsageDayRange.isInRange(
+                            dayKey: dayKey,
+                            since: range.scanSinceKey,
+                            until: range.scanUntilKey)
+                        else { return }
 
                         guard let message else { return }
                         guard let model = message["model"] as? String else { return }
@@ -202,20 +222,23 @@ extension CostUsageScanner {
 
                         let input = max(0, toInt(usage["input_tokens"]))
                         let cacheCreate = max(0, toInt(usage["cache_creation_input_tokens"]))
-                        let cacheCreate1h = Self.claudeOneHourCacheCreationTokens(
-                            usage: usage,
-                            total: cacheCreate)
                         let cacheRead = max(0, toInt(usage["cache_read_input_tokens"]))
                         let output = max(0, toInt(usage["output_tokens"]))
                         if input == 0, cacheCreate == 0, cacheRead == 0, output == 0 {
                             return
                         }
+                        let cacheCreate1h = Self.claudeOneHourCacheCreationTokens(
+                            usage: usage,
+                            total: cacheCreate)
 
                         // Proxies may put a local, cache-unaware estimate in message_start.
                         // Missing stop_reason alone is not evidence of incomplete legacy usage.
                         let isIncomplete = message["stop_reason"] is NSNull && input > 0 && output == 0
                             && usage["cache_read_input_tokens"] == nil
                             && usage["cache_creation_input_tokens"] == nil
+                        #if DEBUG
+                        if !isIncomplete { recordClaudeScanWork(.claudeCostCalculation) }
+                        #endif
                         let cost = isIncomplete ? nil : pricingResolver.costUSD(
                             model: model,
                             inputTokens: input,
@@ -225,44 +248,26 @@ extension CostUsageScanner {
                             outputTokens: output,
                             pricingDate: timestamp)
                         let costNanos = cost.flatMap { Int(exactly: ($0 * costScale).rounded()) }
-                        let tokens = ClaudeTokens(
+
+                        let messageId = message["id"] as? String
+                        let requestId = obj["requestId"] as? String ?? obj["request_id"] as? String
+                        let normalizedModel = pricingResolver.normalize(model)
+                        let row = ClaudeUsageRow(
+                            dayKey: dayKey,
+                            model: rowStrings.intern(normalizedModel),
+                            sessionId: sessionId.map(rowStrings.intern),
+                            messageId: messageId,
+                            requestId: requestId,
+                            timestampUnixMs: Int64((timestamp.timeIntervalSince1970 * 1000).rounded()),
+                            isSidechain: toBool(obj["isSidechain"]),
+                            pathRole: pathRole,
                             input: input,
                             cacheRead: cacheRead,
                             cacheCreate: cacheCreate,
                             cacheCreate1h: cacheCreate1h,
                             output: output,
                             costNanos: costNanos ?? 0,
-                            costPriced: costNanos != nil)
-
-                        guard CostUsageDayRange.isInRange(
-                            dayKey: dayKey,
-                            since: range.scanSinceKey,
-                            until: range.scanUntilKey)
-                        else { return }
-
-                        let messageId = message["id"] as? String
-                        let requestId = obj["requestId"] as? String
-                        let sessionId = obj["sessionId"] as? String
-                            ?? obj["session_id"] as? String
-                            ?? obj.dictionary("metadata")?["sessionId"] as? String
-                            ?? message.dictionary("metadata")?["sessionId"] as? String
-                        let normalizedModel = pricingResolver.normalize(model)
-                        let row = ClaudeUsageRow(
-                            dayKey: dayKey,
-                            model: normalizedModel,
-                            sessionId: sessionId,
-                            messageId: messageId,
-                            requestId: requestId,
-                            timestampUnixMs: Int64((timestamp.timeIntervalSince1970 * 1000).rounded()),
-                            isSidechain: toBool(obj["isSidechain"]),
-                            pathRole: pathRole,
-                            input: tokens.input,
-                            cacheRead: tokens.cacheRead,
-                            cacheCreate: tokens.cacheCreate,
-                            cacheCreate1h: tokens.cacheCreate1h,
-                            output: tokens.output,
-                            costNanos: tokens.costNanos,
-                            costPriced: tokens.costPriced,
+                            costPriced: costNanos != nil,
                             isIncomplete: isIncomplete ? true : nil)
 
                         // Keep the final cumulative chunk for each response.
@@ -281,7 +286,7 @@ extension CostUsageScanner {
             parsedBytes = startOffset
         }
 
-        let rows = keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
+        let rows = Self.orderedClaudeRows(keyed: keyedRows, unkeyed: unkeyedRows)
         return ClaudeParseResult(rows: rows, parsedBytes: parsedBytes)
     }
 
@@ -333,7 +338,20 @@ extension CostUsageScanner {
             }
         }
 
-        return keyedRows.keys.sorted().compactMap { keyedRows[$0] } + unkeyedRows
+        return Self.orderedClaudeRows(keyed: keyedRows, unkeyed: unkeyedRows)
+    }
+
+    private static func orderedClaudeRows(
+        keyed: [ClaudeRowKey: ClaudeUsageRow],
+        unkeyed: [ClaudeUsageRow]) -> [ClaudeUsageRow]
+    {
+        var rows: [ClaudeUsageRow] = []
+        rows.reserveCapacity(keyed.count + unkeyed.count)
+        for key in keyed.keys.sorted() {
+            if let row = keyed[key] { rows.append(row) }
+        }
+        rows.append(contentsOf: unkeyed)
+        return rows
     }
 
     private static func claudeRowWins(
@@ -352,75 +370,108 @@ extension CostUsageScanner {
         return lhs.path < rhs.path
     }
 
-    private static func reconciledClaudeRows(cache: CostUsageCache) -> [ClaudeUsageRow] {
+    private typealias ClaudeRowReference = (file: Int, row: Int)
+
+    #if DEBUG
+    static var claudeWinnerPayloadStride: Int {
+        MemoryLayout<ClaudeRowReference>.stride
+    }
+    #endif
+
+    static func reconciledClaudeRows(cache: CostUsageCache) -> [ClaudeUsageRow] {
+        self.reconcileClaudeRows(cache: cache, collectFileIndexes: false).rows
+    }
+
+    /// Same winners and order as `reconciledClaudeRows`, plus each row's source file for session attribution.
+    static func reconciledClaudeRowsWithFiles(cache: CostUsageCache)
+        -> (rows: [ClaudeUsageRow], fileIndexes: [Int32], filePaths: [String])
+    {
+        self.reconcileClaudeRows(cache: cache, collectFileIndexes: true)
+    }
+
+    private static func reconcileClaudeRows(
+        cache: CostUsageCache,
+        collectFileIndexes: Bool) -> (rows: [ClaudeUsageRow], fileIndexes: [Int32], filePaths: [String])
+    {
         #if DEBUG
         recordClaudeScanWork(.reconcile)
         #endif
         var rows: [ClaudeUsageRow] = []
-        var winners: [ClaudeRowKey: (path: String, row: ClaudeUsageRow)] = [:]
+        var fileIndexes: [Int32] = []
+        var winners: [ClaudeRowKey: ClaudeRowReference] = [:]
+        // These immutable array references keep winner indexes stable without copying their row buffers.
+        let files: [(path: String, rows: [ClaudeUsageRow])] = cache.files.keys.sorted().compactMap { path in
+            guard let fileRows = cache.files[path]?.claudeRows else { return nil }
+            return (path, fileRows)
+        }
 
-        for path in cache.files.keys.sorted() {
-            guard let fileRows = cache.files[path]?.claudeRows else { continue }
-            for row in fileRows {
+        for (fileIndex, file) in files.enumerated() {
+            for (rowIndex, row) in file.rows.enumerated() {
                 guard let canonicalKey = Self.claudeCanonicalRowKey(row) else {
                     rows.append(row)
+                    if collectFileIndexes { fileIndexes.append(Int32(fileIndex)) }
                     continue
                 }
-                let candidate = (path: path, row: row)
-                if let existing = winners[canonicalKey] {
-                    if Self.claudeRowWins(lhs: candidate, rhs: existing) {
-                        winners[canonicalKey] = candidate
-                    }
-                } else {
-                    winners[canonicalKey] = candidate
+                if let existing = winners[canonicalKey],
+                   !Self.claudeRowWins(
+                       lhs: (path: file.path, row: row),
+                       rhs: (path: files[existing.file].path, row: files[existing.file].rows[existing.row]))
+                {
+                    continue
                 }
+                winners[canonicalKey] = (fileIndex, rowIndex)
             }
         }
 
-        rows.append(contentsOf: winners.keys.sorted().compactMap { winners[$0]?.row })
-        return rows
+        rows.reserveCapacity(rows.count + winners.count)
+        if collectFileIndexes { fileIndexes.reserveCapacity(rows.count + winners.count) }
+        for key in winners.keys.sorted() {
+            guard let winner = winners[key] else { continue }
+            rows.append(files[winner.file].rows[winner.row])
+            if collectFileIndexes { fileIndexes.append(Int32(winner.file)) }
+        }
+        return (rows, fileIndexes, collectFileIndexes ? files.map(\.path) : [])
     }
 
-    private static func rebuildClaudeDays(cache: inout CostUsageCache) {
+    static func rebuildClaudeDays(cache: inout CostUsageCache, rows: [ClaudeUsageRow]) {
         var days: [String: [String: [Int]]] = [:]
         var overflowed: Set<ClaudeDayModelKey> = []
 
-        for row in Self.reconciledClaudeRows(cache: cache) {
+        for row in rows {
             let key = ClaudeDayModelKey(day: row.dayKey, model: row.model)
             guard !overflowed.contains(key) else { continue }
-            var dayModels = days[row.dayKey] ?? [:]
-            let packed = dayModels[row.model] ?? [0, 0, 0, 0, 0, 0, 0, 0]
-            if row.isIncomplete == true {
-                // Retain the day/model so missing usage is visible without treating it as zero activity.
-                dayModels[row.model] = packed
-                days[row.dayKey] = dayModels
-                continue
-            }
-            let delta = [
-                row.input,
-                row.cacheRead,
-                row.cacheCreate,
-                row.output,
-                row.costNanos,
-                1,
-                (row.costPriced ?? (row.costNanos > 0)) ? 1 : 0,
-                row.cacheCreate1h ?? 0,
-            ]
-            let summed = zip(packed, delta).compactMap { current, incoming -> Int? in
-                let sum = current.addingReportingOverflow(incoming)
-                return sum.overflow ? nil : sum.partialValue
-            }
-            if summed.count == packed.count {
-                dayModels[row.model] = summed
-            } else {
+            if !Self.addClaudeRow(
+                row,
+                to: &days[row.dayKey, default: [:]][row.model, default: [0, 0, 0, 0, 0, 0, 0, 0]])
+            {
                 // Raw rows retain every metric; the legacy packed format cannot represent an unavailable total.
                 overflowed.insert(key)
-                dayModels.removeValue(forKey: row.model)
+                days[row.dayKey]?.removeValue(forKey: row.model)
             }
-            days[row.dayKey] = dayModels
         }
 
         cache.days = days
+    }
+
+    private static func addClaudeRow(_ row: ClaudeUsageRow, to packed: inout [Int]) -> Bool {
+        // Retain incomplete day/models without treating their missing usage as zero activity.
+        guard row.isIncomplete != true else { return true }
+        let delta = [
+            row.input,
+            row.cacheRead,
+            row.cacheCreate,
+            row.output,
+            row.costNanos,
+            1,
+            (row.costPriced ?? (row.costNanos > 0)) ? 1 : 0,
+            row.cacheCreate1h ?? 0,
+        ]
+        for (index, incoming) in delta.enumerated() {
+            let sum = packed[index].addingReportingOverflow(incoming)
+            guard !sum.overflow else { return false }
+            packed[index] = sum.partialValue
+        }
+        return true
     }
 
     private static let vertexProviderKeys: Set<String> = [
@@ -436,18 +487,32 @@ extension CostUsageScanner {
         "client",
     ]
 
-    private static func matchesClaudeProviderFilter(
-        obj: ClaudeJSONObject,
-        message: ClaudeJSONObject?,
-        filter: ClaudeLogProviderFilter) -> Bool
-    {
-        switch filter {
-        case .all:
-            true
-        case .vertexAIOnly:
-            self.isVertexAIUsageEntry(obj: obj, message: message)
-        case .excludeVertexAI:
-            !self.isVertexAIUsageEntry(obj: obj, message: message)
+    private static let vertexMetadataRawMarkers: [StaticString] = [
+        "vertex", "Vertex", "gcp", "Gcp", #"\u004"#, #"\u005"#, #"\u006"#, #"\u007"#,
+    ]
+
+    private static func couldContainVertexAIMetadata(_ line: Data) -> Bool {
+        line.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            guard let base = bytes.baseAddress else { return false }
+            // Foundation's lowercase/canonical substring matching cannot create these ASCII markers
+            // from non-ASCII. Combining scalars can prevent matches; the decoded classifier decides positives.
+            // Escape prefixes cover ASCII letters, @, and underscores regardless of the final hex digit's case.
+            return self.vertexMetadataRawMarkers.contains { marker in
+                marker.withUTF8Buffer { needle in
+                    var offset = 0
+                    while offset <= bytes.count - needle.count {
+                        // Skip payload bytes in libc; inspect only candidate starts in Swift.
+                        guard let found = memchr(base + offset, Int32(needle[0]), bytes.count - offset)
+                        else { return false }
+                        offset = base.distance(to: found)
+                        if needle.count <= bytes.count - offset,
+                           needle.indices.allSatisfy({ bytes[offset + $0] | 0x20 == needle[$0] | 0x20 })
+                        { return true }
+                        offset += 1
+                    }
+                    return false
+                }
+            }
         }
     }
 
@@ -460,7 +525,11 @@ extension CostUsageScanner {
         self.isVertexAIUsageEntry(obj: obj, message: obj.dictionary("message"))
     }
 
-    private static func isVertexAIUsageEntry(obj: ClaudeJSONObject, message: ClaudeJSONObject?) -> Bool {
+    private static func isVertexAIUsageEntry(
+        obj: ClaudeJSONObject,
+        message: ClaudeJSONObject?,
+        scanMetadata: Bool = true) -> Bool
+    {
         // Primary detection: Vertex AI message IDs and request IDs have "vrtx" prefix
         // e.g., "msg_vrtx_0154LUXjFVzQGUca3yK2RUeo", "req_vrtx_011CWjK86SWeFuXqZKUtgB1H"
         if let messageId = message?["id"] as? String,
@@ -477,27 +546,20 @@ extension CostUsageScanner {
         // Secondary detection: model name with @ version separator (Vertex AI format)
         // e.g., "claude-opus-4-5@20251101" vs "claude-opus-4-5-20251101"
         if let model = message?["model"] as? String,
-           Self.modelNameLooksVertex(model)
+           model.hasPrefix("claude-"), model.contains("@")
         {
             return true
         }
 
         // The recursive walk already includes root and message metadata, requests, context, and client.
-        return Self.containsVertexAIMetadata(in: obj)
-    }
-
-    /// Detects Vertex AI model names by format.
-    /// Vertex AI uses @ for version separator: claude-opus-4-5@20251101
-    /// Anthropic API uses -: claude-opus-4-5-20251101
-    private static func modelNameLooksVertex(_ model: String) -> Bool {
-        // Vertex AI model format: claude-{variant}@{version}
-        // Examples: claude-opus-4-5@20251101, claude-sonnet-4-5@20250514
-        guard model.hasPrefix("claude-") else { return false }
-        return model.contains("@")
+        return scanMetadata && Self.containsVertexAIMetadata(in: obj)
     }
 
     private static func containsVertexAIMetadata(in dict: ClaudeJSONObject) -> Bool {
-        dict.contains { key, value in
+        #if DEBUG
+        recordClaudeScanWork(.vertexMetadataWalk)
+        #endif
+        return dict.contains { key, value in
             if self.containsClaudeVertexMarker(key, includeGCP: true) {
                 return true
             }
@@ -548,6 +610,16 @@ extension CostUsageScanner {
         return lower.contains("vertex") || (includeGCP && lower.contains("gcp"))
     }
 
+    private static func claudeRootExists(atPath path: String) throws -> Bool {
+        var info = stat()
+        guard path.withCString({ fstatat(AT_FDCWD, $0, &info, 0) }) == 0 else {
+            let code = errno
+            if code == ENOENT || code == ENOTDIR { return false }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: path])
+        }
+        return true
+    }
+
     private static func claudeRootCandidates(for rootPath: String) -> [String] {
         if rootPath.hasPrefix("/var/") {
             return ["/private" + rootPath, rootPath]
@@ -559,22 +631,12 @@ extension CostUsageScanner {
         return [rootPath]
     }
 
-    private struct ClaudeSourceFile {
-        let url: URL
-        let stamp: CostUsageClaudeFileStamp
-    }
-
-    private struct ClaudeSourceInventory {
-        var files: [String: ClaudeSourceFile] = [:]
-
-        var stamps: [String: CostUsageClaudeFileStamp] {
-            self.files.mapValues(\.stamp)
-        }
-    }
-
     private struct ClaudeScanState {
         var cache: CostUsageCache
         var sourceFileIDs: [String: String]
+        var sourceDayBounds: [String: CostUsageClaudeDayBounds]
+        var sourceProjectPaths: [String: [String: String]]
+        let previousWindow: (since: String, until: String)?
         let range: CostUsageDayRange
         let providerFilter: ClaudeLogProviderFilter
         let forceFullScan: Bool
@@ -584,22 +646,32 @@ extension CostUsageScanner {
     }
 
     private static func processClaudeFile(
-        source: ClaudeSourceFile,
+        path: String,
+        stamp: CostUsageClaudeFileStamp,
         state: inout ClaudeScanState) throws
     {
         try state.checkCancellation?()
-        let path = source.url.path
-        let stamp = source.stamp
         let cached = state.cache.files[path]
         let sameFile = state.sourceFileIDs[path] == stamp.fileID
 
         if let cached, sameFile,
            cached.mtimeUnixMs == stamp.mtimeUnixMs,
            cached.size == stamp.size,
-           !state.forceFullScan,
            !state.changedPaths.contains(path)
         {
-            return
+            if !state.forceFullScan { return }
+            if let previous = state.previousWindow, let bounds = state.sourceDayBounds[path] {
+                if bounds.isOutside(since: state.range.scanSinceKey, until: state.range.scanUntilKey) {
+                    state.cache.files[path]?.claudeRows = []
+                    return
+                }
+                // A narrower window can uncover discarded duplicates unless both windows selected the whole file.
+                if bounds.isInside(since: previous.since, until: previous.until),
+                   bounds.isInside(since: state.range.scanSinceKey, until: state.range.scanUntilKey)
+                {
+                    return
+                }
+            }
         }
 
         let startOffset: Int64 = if let cached, sameFile, !state.forceFullScan,
@@ -616,50 +688,81 @@ extension CostUsageScanner {
         #if DEBUG
         Self.recordClaudeScanWork(.transcriptParse(startOffset: startOffset))
         #endif
+        var dayBounds = startOffset > 0 ? state.sourceDayBounds[path] : CostUsageClaudeDayBounds()
+        // An append keeps each session's first cwd; a full parse recomputes them.
+        let projectPaths = ClaudeSessionProjectPaths(startOffset > 0 ? state.sourceProjectPaths[path] ?? [:] : [:])
         let parsed = try Self.parseClaudeFileCancellable(
-            fileURL: source.url,
+            fileURL: URL(fileURLWithPath: path),
             range: state.range,
             providerFilter: state.providerFilter,
             startOffset: startOffset,
             pricingResolver: state.pricingResolver,
+            recordDay: { dayBounds?.include($0) },
+            projectPaths: projectPaths,
             checkCancellation: state.checkCancellation)
         let rows = startOffset > 0 ? Self.mergeClaudeRows(existing: cached?.claudeRows ?? [], delta: parsed.rows)
             : parsed.rows
-        let usage = Self.makeFileUsage(
+        let usage = CostUsageFileUsage(
             mtimeUnixMs: stamp.mtimeUnixMs,
             size: stamp.size,
             days: [:],
             parsedBytes: parsed.parsedBytes,
+            codexCostCacheComplete: true,
             claudeRows: rows)
         state.cache.files[path] = usage
         state.sourceFileIDs[path] = stamp.fileID
+        // Only a complete source scan can certify that no filtered timestamp lies beyond these bounds.
+        let sourceKey = state.sourceFileIDs.index(forKey: path).map { state.sourceFileIDs[$0].key } ?? path
+        state.sourceDayBounds[sourceKey] = parsed.parsedBytes == stamp.size ? dayBounds : nil
+        state.sourceProjectPaths[sourceKey] = projectPaths.bySession.isEmpty ? nil : projectPaths.bySession
     }
 
     private static func inventoryClaudeRoots(
         _ roots: [URL],
-        checkCancellation: CancellationCheck?) throws -> ClaudeSourceInventory
+        checkCancellation: CancellationCheck?) throws -> [String: CostUsageClaudeFileStamp]
     {
-        var inventory = ClaudeSourceInventory()
+        var inventory: [String: CostUsageClaudeFileStamp] = [:]
 
         for root in roots {
             try checkCancellation?()
             let rootPath = root.path
             let rootCandidates = Self.claudeRootCandidates(for: rootPath)
-            guard let existingRootPath = rootCandidates.first(where: { FileManager.default.fileExists(atPath: $0) })
+            // A root that exists but cannot be inspected must fail the scan, not silently drop its sources.
+            guard let existingRootPath = try rootCandidates.first(where: { try Self.claudeRootExists(atPath: $0) })
             else { continue }
             let existingRoot = existingRootPath == rootPath ? root : URL(fileURLWithPath: existingRootPath)
+            if existingRoot.pathExtension == "jsonl",
+               let stamp = try CostUsageClaudeFileStamp.readIfPresent(at: existingRoot)
+            {
+                inventory[existingRoot.path] = stamp
+                continue
+            }
+            var enumerationError: Error?
             guard let enumerator = FileManager.default.enumerator(
-                at: existingRoot,
+                at: existingRoot.resolvingSymlinksInPath(),
                 includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles, .skipsPackageDescendants])
-            else { continue }
+                options: [.skipsHiddenFiles, .skipsPackageDescendants],
+                errorHandler: { _, error in
+                    // Files removed mid-walk are ordinary churn; unreadable directories would undercount.
+                    if CostUsageClaudeFileStamp.isMissingFileError(error) { return true }
+                    enumerationError = error
+                    return false
+                })
+            else {
+                guard try Self.claudeRootExists(atPath: existingRootPath) else { continue }
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileReadUnknownError,
+                    userInfo: [NSFilePathErrorKey: existingRootPath])
+            }
 
             for case let url as URL in enumerator {
                 try checkCancellation?()
                 guard url.pathExtension.lowercased() == "jsonl" else { continue }
-                guard let stamp = CostUsageClaudeFileStamp.read(at: url), stamp.size > 0 else { continue }
-                inventory.files[url.path] = ClaudeSourceFile(url: url, stamp: stamp)
+                guard let stamp = try CostUsageClaudeFileStamp.readIfPresent(at: url), stamp.size > 0 else { continue }
+                inventory[url.path] = stamp
             }
+            if let enumerationError { throw enumerationError }
         }
         return inventory
     }
@@ -672,8 +775,30 @@ extension CostUsageScanner {
         reportContext: CostUsageReportContext? = nil,
         checkCancellation: CancellationCheck?) throws -> CostUsageDailyReport
     {
+        try self.loadClaudeReport(
+            provider: provider,
+            range: range,
+            now: now,
+            options: options,
+            reportContext: reportContext,
+            includeBreakdowns: false,
+            checkCancellation: checkCancellation).daily
+    }
+
+    // swiftlint:disable:next function_body_length
+    static func loadClaudeReport(
+        provider: UsageProvider,
+        range: CostUsageDayRange,
+        now: Date,
+        options: Options,
+        reportContext: CostUsageReportContext? = nil,
+        includeBreakdowns: Bool = false,
+        checkCancellation: CancellationCheck?) throws -> ClaudeReportProjections
+    {
+        // Provider-specific by design: only native Claude transcripts carry project and session attribution.
+        let buildsBreakdowns = includeBreakdowns && provider == .claude
         let roots = self.defaultClaudeProjectsRoots(options: options)
-        let inventory = try Self.inventoryClaudeRoots(roots, checkCancellation: checkCancellation)
+        let sourceInventory = try Self.inventoryClaudeRoots(roots, checkCancellation: checkCancellation)
         try checkCancellation?()
 
         let cacheContext = reportContext ?? .regular
@@ -685,7 +810,7 @@ extension CostUsageScanner {
         let cacheArtifactStamp = CostUsageClaudeFileStamp.read(at: cacheURL)
         let pricingURL = ModelsDevCache.cacheFileURL(cacheRoot: options.cacheRoot)
         let pricingArtifactStamp = CostUsageClaudeFileStamp.read(at: pricingURL)
-        let reportKey = Self.claudeReportMemoKey(
+        var reportKey = Self.claudeReportMemoKey(
             provider: provider,
             providerFilter: options.claudeLogProviderFilter,
             range: range,
@@ -693,16 +818,18 @@ extension CostUsageScanner {
             artifactStamps: (cache: cacheArtifactStamp, pricing: pricingArtifactStamp))
         let memo = CostUsageClaudeReportMemo.shared
         let priorMemo = memo.entry(provider: provider, canonicalCachePath: canonicalCachePath)
-        let sourceInventory = inventory.stamps
 
         if !options.forceRescan,
            let priorMemo,
            reportContext == nil || priorMemo.hasWindowScopedRows,
            priorMemo.sourceInventory == sourceInventory,
-           priorMemo.reportKey == reportKey
+           priorMemo.reportKey == reportKey,
+           !buildsBreakdowns || priorMemo.breakdowns != nil
         {
             try checkCancellation?()
-            return priorMemo.report
+            return ClaudeReportProjections(
+                daily: priorMemo.report,
+                breakdowns: buildsBreakdowns ? priorMemo.breakdowns : nil)
         }
 
         var artifact = CostUsageClaudeCacheIO.load(
@@ -747,17 +874,32 @@ extension CostUsageScanner {
                     lastScanUnixMs: cache.lastScanUnixMs,
                     timeZoneIdentifier: cache.timeZoneIdentifier)
                 artifact.sourceFileIDs = [:]
+                artifact.sourceDayBounds = [:]
+                artifact.sourceProjectPaths = [:]
             }
             let changedPaths: Set<String> = if let priorMemo {
-                Set(inventory.files.keys.filter { path in
+                Set(sourceInventory.keys.filter { path in
                     priorMemo.sourceInventory[path] != sourceInventory[path]
                 })
             } else {
                 []
             }
+            let previousWindow: (since: String, until: String)? = if reportContext != nil, !options.forceRescan,
+                                                                     let priorMemo,
+                                                                     priorMemo.certifiesStoredWindow(
+                                                                         reportKey: reportKey,
+                                                                         cache: cache)
+            {
+                (since: priorMemo.reportKey.scanSinceKey, until: priorMemo.reportKey.scanUntilKey)
+            } else {
+                nil
+            }
             var scanState = ClaudeScanState(
                 cache: cache,
                 sourceFileIDs: artifact.sourceFileIDs,
+                sourceDayBounds: artifact.sourceDayBounds,
+                sourceProjectPaths: artifact.sourceProjectPaths,
+                previousWindow: previousWindow,
                 range: range,
                 providerFilter: providerFilter,
                 forceFullScan: forceFullScan,
@@ -765,21 +907,30 @@ extension CostUsageScanner {
                 pricingResolver: pricingResolver,
                 checkCancellation: checkCancellation)
 
-            for path in inventory.files.keys.sorted() {
-                guard let source = inventory.files[path] else { continue }
-                try Self.processClaudeFile(source: source, state: &scanState)
+            for path in sourceInventory.keys.sorted() {
+                guard let stamp = sourceInventory[path] else { continue }
+                try Self.processClaudeFile(path: path, stamp: stamp, state: &scanState)
             }
             try checkCancellation?()
 
             cache = scanState.cache
             artifact.sourceFileIDs = scanState.sourceFileIDs.filter { sourceInventory[$0.key] != nil }
+            artifact.sourceDayBounds = scanState.sourceDayBounds.filter { sourceInventory[$0.key] != nil }
+            artifact.sourceProjectPaths = scanState.sourceProjectPaths.filter { sourceInventory[$0.key] != nil }
             cache.roots = nil
 
             for key in cache.files.keys where sourceInventory[key] == nil {
                 cache.files.removeValue(forKey: key)
             }
+        }
 
-            Self.rebuildClaudeDays(cache: &cache)
+        // Keep the same winner and summation order for both projections of this cache snapshot.
+        let reconciled = buildsBreakdowns
+            ? Self.reconciledClaudeRowsWithFiles(cache: cache)
+            : (rows: Self.reconciledClaudeRows(cache: cache), fileIndexes: [], filePaths: [])
+        let rows = reconciled.rows
+        if shouldMutateCache {
+            Self.rebuildClaudeDays(cache: &cache, rows: rows)
             Self.pruneDays(cache: &cache, sinceKey: range.scanSinceKey, untilKey: range.scanUntilKey)
             cache.scanSinceKey = range.scanSinceKey
             cache.scanUntilKey = range.scanUntilKey
@@ -791,11 +942,19 @@ extension CostUsageScanner {
 
         let report = Self.buildClaudeReportFromCache(
             cache: cache,
+            rows: rows,
             range: range,
             pricingResolver: pricingResolver)
         try checkCancellation?()
-
         artifact.usage = cache
+        let breakdowns = buildsBreakdowns ? Self.buildClaudeReportBreakdowns(
+            artifact: artifact,
+            reconciled: reconciled,
+            daily: report,
+            range: range,
+            pricingResolver: pricingResolver) : nil
+        try checkCancellation?()
+
         let committedCacheStamp: CostUsageClaudeFileStamp? = if shouldMutateCache {
             try CostUsageClaudeCacheIO.save(
                 provider: provider,
@@ -809,28 +968,26 @@ extension CostUsageScanner {
         }
 
         let finalCacheArtifactStamp = CostUsageClaudeFileStamp.read(at: cacheURL)
-        let finalPricingArtifactStamp = CostUsageClaudeFileStamp.read(at: pricingURL)
-        let finalReportKey = Self.claudeReportMemoKey(
-            provider: provider,
-            providerFilter: providerFilter,
-            range: range,
-            roots: roots,
-            artifactStamps: (cache: finalCacheArtifactStamp, pricing: finalPricingArtifactStamp))
         let cacheArtifactIsCurrent = if shouldMutateCache {
             committedCacheStamp != nil && finalCacheArtifactStamp == committedCacheStamp
         } else {
             finalCacheArtifactStamp == cacheArtifactStamp
         }
-        if cacheArtifactIsCurrent, finalPricingArtifactStamp == pricingArtifactStamp {
-            memo.store(
+        if cacheArtifactIsCurrent {
+            // Keep the window certificate even if pricing was replaced during this pass.
+            // The earlier pricing stamp makes report reuse miss and reprice cached rows.
+            reportKey.cacheArtifactStamp = finalCacheArtifactStamp
+            let stored = memo.store(
                 provider: provider,
                 canonicalCachePath: canonicalCachePath,
                 sourceInventory: sourceInventory,
-                reportKey: finalReportKey,
+                reportKey: reportKey,
                 report: report,
+                breakdowns: breakdowns,
                 hasWindowScopedRows: hasWindowScopedBaseline || (shouldMutateCache && forceFullScan))
+            return ClaudeReportProjections(daily: stored.report, breakdowns: breakdowns)
         }
-        return report
+        return ClaudeReportProjections(daily: report, breakdowns: breakdowns)
     }
 
     private static func claudeReportMemoKey(
@@ -861,20 +1018,12 @@ extension CostUsageScanner {
 
     static func buildClaudeReportFromCache(
         cache: CostUsageCache,
+        rows: [ClaudeUsageRow],
         range: CostUsageDayRange,
-        now: Date = Date(),
-        modelsDevCacheRoot: URL? = nil) -> CostUsageDailyReport
-    {
-        self.buildClaudeReportFromCache(
-            cache: cache,
-            range: range,
-            pricingResolver: CostUsagePricing.ClaudeResolver(now: now, cacheRoot: modelsDevCacheRoot))
-    }
-
-    private static func buildClaudeReportFromCache(
-        cache: CostUsageCache,
-        range: CostUsageDayRange,
-        pricingResolver: CostUsagePricing.ClaudeResolver) -> CostUsageDailyReport
+        pricingResolver: CostUsagePricing.ClaudeResolver,
+        hasCompleteRows knownHasCompleteRows: Bool? = nil,
+        includesTemporal: Bool = true,
+        unresolvedDayModels: Set<ClaudeDayModelKey> = []) -> CostUsageDailyReport
     {
         var entries: [CostUsageDailyReport.Entry] = []
         var temporalBuckets = TemporalBuckets()
@@ -887,12 +1036,14 @@ extension CostUsageScanner {
         var costSeen = false
         var hasTokens = false
         let repricedCosts = self.claudeTemporalPricing(
-            rows: Self.reconciledClaudeRows(cache: cache),
+            rows: rows,
             range: range,
             pricingResolver: pricingResolver,
+            includesTemporal: includesTemporal,
             temporalBuckets: &temporalBuckets)
 
-        let hasCompleteRows = !cache.files.isEmpty && cache.files.values.allSatisfy { $0.claudeRows != nil }
+        let hasCompleteRows = knownHasCompleteRows
+            ?? (!cache.files.isEmpty && cache.files.values.allSatisfy { $0.claudeRows != nil })
         let modelsByDay = hasCompleteRows
             ? Dictionary(grouping: repricedCosts.keys, by: \.day).mapValues { $0.map(\.model).sorted() }
             : cache.days.mapValues { $0.keys.sorted() }
@@ -917,7 +1068,8 @@ extension CostUsageScanner {
             var dayCostSeen = false
 
             for model in modelNames {
-                let repricedCost = repricedCosts[ClaudeDayModelKey(day: day, model: model)]
+                let key = ClaudeDayModelKey(day: day, model: model)
+                let repricedCost = repricedCosts[key]
                 let counts = hasCompleteRows
                     ? repricedCost ?? ClaudeReportAggregate()
                     : ClaudeReportAggregate(packed: cache.days[day]?[model] ?? [])
@@ -933,17 +1085,17 @@ extension CostUsageScanner {
 
                 let incompleteCount = repricedCost?.incompleteRequestCount ?? 0
                 dayIncompleteCount += incompleteCount
-                let currentPricingCost: Double? = if let repricedCost,
-                                                     sampleCount > 0,
-                                                     repricedCost.sampleCount == sampleCount,
-                                                     !repricedCost.unresolved,
-                                                     repricedCost.total.isFinite
+                let cost: Double? = if let repricedCost,
+                                       sampleCount > 0,
+                                       repricedCost.sampleCount == sampleCount,
+                                       !repricedCost.unresolved,
+                                       !unresolvedDayModels.contains(key),
+                                       repricedCost.total.isFinite
                 {
                     repricedCost.total
                 } else {
                     nil
                 }
-                let cost = currentPricingCost
                 breakdown.append(
                     CostUsageDailyReport.ModelBreakdown(
                         modelName: model,
@@ -957,30 +1109,30 @@ extension CostUsageScanner {
                 }
             }
 
-            let sortedBreakdown = Self.sortedModelBreakdowns(breakdown)
-
             var dayTokens = dayInput
             dayTokens.merge(dayCacheRead)
             dayTokens.merge(dayCacheCreate)
             dayTokens.merge(dayOutput)
-            let dayTotal = dayTokens.value
             let entryCost = dayCostSeen && dayCost.isFinite ? dayCost : nil
             let unpricedCount = daySampleCount.value.flatMap { samples in
                 dayPricedCount.value.map { samples - $0 }
             }
+            // With request rows, completed requests for models without a price are known unpriced coverage,
+            // not missing history. Row-less legacy caches cannot prove that, so they keep the old shape.
+            let hasCoverageGap = dayIncompleteCount > 0 || (hasCompleteRows && (unpricedCount ?? 0) > 0)
             entries.append(CostUsageDailyReport.Entry(
                 date: day,
                 inputTokens: dayHasTokens ? dayInput.value : nil,
                 outputTokens: dayHasTokens ? dayOutput.value : nil,
                 cacheReadTokens: dayHasTokens ? dayCacheRead.value : nil,
                 cacheCreationTokens: dayHasTokens ? dayCacheCreate.value : nil,
-                totalTokens: dayHasTokens ? dayTotal : nil,
+                totalTokens: dayHasTokens ? dayTokens.value : nil,
                 costUSD: entryCost,
                 modelsUsed: modelNames,
-                modelBreakdowns: sortedBreakdown,
-                unpricedRequestCount: dayIncompleteCount > 0 ? unpricedCount : nil,
+                modelBreakdowns: Self.sortedModelBreakdowns(breakdown),
+                unpricedRequestCount: hasCoverageGap ? unpricedCount : nil,
                 unmeteredRequestCount: dayIncompleteCount > 0 ? dayIncompleteCount : nil,
-                estimatedRequestCount: dayIncompleteCount > 0 ? dayPricedCount.value : nil))
+                estimatedRequestCount: hasCoverageGap ? dayPricedCount.value : nil))
 
             hasTokens = hasTokens || dayHasTokens
             totalInput.merge(dayInput)
@@ -1015,6 +1167,7 @@ extension CostUsageScanner {
         rows: [ClaudeUsageRow],
         range: CostUsageDayRange,
         pricingResolver: CostUsagePricing.ClaudeResolver,
+        includesTemporal: Bool,
         temporalBuckets: inout TemporalBuckets) -> [ClaudeDayModelKey: ClaudeReportAggregate]
     {
         let costScale = 1_000_000_000.0
@@ -1066,7 +1219,9 @@ extension CostUsageScanner {
             }
             repricedCosts[key] = aggregate
 
-            self.addClaudeTemporal(row: row, costUSD: cost, range: range, into: &temporalBuckets)
+            if includesTemporal {
+                self.addClaudeTemporal(row: row, costUSD: cost, range: range, into: &temporalBuckets)
+            }
         }
 
         return repricedCosts

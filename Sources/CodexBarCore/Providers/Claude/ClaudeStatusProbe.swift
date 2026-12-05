@@ -78,6 +78,8 @@ public struct ClaudeStatusProbe: Sendable {
         "Claude CLI /usage returned a subscription notice without session quota data. " +
         "Local cost and token history remain available."
 
+    private static let usageInsightsMarker = "What's contributing to your limits usage?"
+
     public var claudeBinary: String = "claude"
     public var timeout: TimeInterval = 20.0
     public var keepCLISessionsAlive: Bool = false
@@ -89,6 +91,8 @@ public struct ClaudeStatusProbe: Sendable {
     #if DEBUG
     public typealias FetchOverride = @Sendable (String, TimeInterval, Bool) async throws -> ClaudeStatusSnapshot
     @TaskLocal static var fetchOverride: FetchOverride?
+    /// Stands in for CodexBar's dedicated probe directory, so tests never use the real Application Support folder.
+    @TaskLocal static var dedicatedProbeDirectoryOverrideForTesting: URL?
     #endif
 
     public init(
@@ -202,7 +206,11 @@ extension ClaudeStatusProbe {
     // MARK: - Parsing helpers
 
     private static func cleanCapture(_ text: String) -> String {
-        ClaudeCLIScreen.render(text, preservePlainReports: true)
+        // Keep the heading to classify insights-only reports, but exclude tool names and usage-share percentages.
+        let rendered = ClaudeCLIScreen.render(text, preservePlainReports: true)
+        guard let insights = rendered.range(of: self.usageInsightsMarker, options: .caseInsensitive)
+        else { return rendered }
+        return String(rendered[..<insights.upperBound])
     }
 
     private struct LabelSearchContext {
@@ -272,16 +280,31 @@ extension ClaudeStatusProbe {
         let opusModels = Set(opusLabels.compactMap(self.weeklyModelName).map(self.normalizedForLabelSearch))
         let hasOpusLabel = !weeklyModels.isDisjoint(with: opusModels)
 
-        if sessionPct == nil {
+        // Without a session row, the first percentage belongs to a weekly window. A near-complete
+        // Current session label still allows recovery from a garbled TUI row ("Curretsession").
+        let hasSessionLabel = labelContext.normalizedLines.contains { self.editDistance($0, "currentsession") <= 1 }
+        if sessionPct == nil, hasSessionLabel {
             let ordered = self.allPercents(usagePanelText)
-            if sessionPct == nil, ordered.indices.contains(0) {
+            if ordered.indices.contains(0) {
                 sessionPct = ordered[0]
             }
         }
 
         let identity = Self.extractIdentity(usageText: clean, statusText: statusClean)
 
-        guard let sessionPct else {
+        let sessionReset = self.extractReset(labelSubstring: "Current session", context: labelContext)
+        let weeklyReset = hasAllModelsWeeklyLabel
+            ? self.extractReset(labelSubstring: "Current week (all models)", context: labelContext)
+            : nil
+        let opusReset = hasOpusLabel
+            ? self.extractReset(labelSubstrings: opusLabels, context: labelContext)
+            : nil
+        let scopedWeeklyUsages = self.extractScopedWeeklyUsages(context: labelContext)
+        let extraRateWindows = self.extraRateWindows(
+            fromScopedWeeklyUsages: scopedWeeklyUsages,
+            fallbackResetDescription: weeklyReset)
+
+        guard sessionPct != nil || weeklyPct != nil || opusPct != nil || !extraRateWindows.isEmpty else {
             Self.dumpIfNeeded(
                 enabled: shouldDump,
                 reason: "missing session label",
@@ -295,18 +318,6 @@ extension ClaudeStatusProbe {
             }
             throw ClaudeStatusProbeError.parseFailed("Missing Current session.")
         }
-
-        let sessionReset = self.extractReset(labelSubstring: "Current session", context: labelContext)
-        let weeklyReset = hasAllModelsWeeklyLabel
-            ? self.extractReset(labelSubstring: "Current week (all models)", context: labelContext)
-            : nil
-        let opusReset = hasOpusLabel
-            ? self.extractReset(labelSubstrings: opusLabels, context: labelContext)
-            : nil
-        let scopedWeeklyUsages = self.extractScopedWeeklyUsages(context: labelContext)
-        let extraRateWindows = self.extraRateWindows(
-            fromScopedWeeklyUsages: scopedWeeklyUsages,
-            fallbackResetDescription: weeklyReset)
 
         return ClaudeStatusSnapshot(
             sessionPercentLeft: sessionPct,
@@ -447,12 +458,7 @@ extension ClaudeStatusProbe {
     }
 
     private static func extractPercent(labelSubstrings: [String], context: LabelSearchContext) -> Int? {
-        for label in labelSubstrings {
-            if let value = self.extractPercent(labelSubstring: label, context: context) {
-                return value
-            }
-        }
-        return nil
+        labelSubstrings.lazy.compactMap { self.extractPercent(labelSubstring: $0, context: context) }.first
     }
 
     private struct ScopedWeeklyUsage {
@@ -682,7 +688,9 @@ extension ClaudeStatusProbe {
             return "Claude CLI usage endpoint is rate limited right now. Please try again later."
         }
         if self.isSubscriptionNoticeOnly(text: text) {
-            return self.subscriptionQuotaUnavailableDescription
+            return text.localizedCaseInsensitiveContains(self.usageInsightsMarker)
+                ? "Claude CLI /usage returned usage insights without quota data."
+                : self.subscriptionQuotaUnavailableDescription
         }
         if lower.contains("failed to load usage data") {
             return "Claude CLI could not load usage data. Open the CLI and retry `/usage`."
@@ -736,7 +744,7 @@ extension ClaudeStatusProbe {
     private static func isUsageStillLoading(text: String) -> Bool {
         let normalized = Self.cleanCapture(text).lowercased().filter { !$0.isWhitespace }
         guard normalized.contains("loadingusage") else { return false }
-        return !self.usageCaptureHasSessionValue(normalized) && self.allPercents(text).isEmpty
+        return !self.usageCaptureHasQuotaValue(normalized) && self.allPercents(text).isEmpty
     }
 
     /// Returns true when the text contains only a subscription notice with no session/weekly quota data.
@@ -746,8 +754,8 @@ extension ClaudeStatusProbe {
     /// notice; `loadingusage` is not treated as quota data in this check so mixed captures surface correctly.
     private static func isSubscriptionNoticeOnly(text: String) -> Bool {
         let normalized = text.lowercased().filter { !$0.isWhitespace }
-        guard normalized.contains("currentlyusingyoursubscription") else { return false }
-        guard normalized.contains("claudecodeusage") else { return false }
+        guard normalized.contains("currentlyusingyoursubscription"),
+              normalized.contains("claudecodeusage") else { return false }
         // Only real session/week labels and actual percentage values count as quota data.
         // `loadingusage` is not quota data — a mixed loading+subscription PTY capture should
         // surface the subscription error, not a still-loading stall.
@@ -883,16 +891,18 @@ extension ClaudeStatusProbe {
     }
 
     private static func weeklyModelName(from line: String) -> String? {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"current\s*week\s*\(([^)]+)\)"#,
-            options: [.caseInsensitive])
-        else { return nil }
-        let range = NSRange(line.startIndex..<line.endIndex, in: line)
-        guard let match = regex.firstMatch(in: line, options: [], range: range),
-              match.numberOfRanges >= 2,
-              let modelRange = Range(match.range(at: 1), in: line)
-        else { return nil }
-        return String(line[modelRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.extractFirst(pattern: #"current\s*week\s*\(([^)]+)\)"#, text: line)
+    }
+
+    /// Stable `usage.details` row ID carrying the CLI's unavailable per-model breakdown notice.
+    public static let modelBreakdownDetailRowID = "claude-model-breakdown"
+
+    static func modelBreakdownNotice(in text: String) -> String? {
+        let clean = self.cleanCapture(text)
+        // Preserve the diagnostic, without advertising the CLI's interactive retry shortcut.
+        return self.extractFirst(
+            pattern: #"(Per-model breakdown unavailable(?:[ \t]*\([^\r\n)]*\))?)"#,
+            text: self.trimToLatestUsagePanel(clean) ?? clean)
     }
 
     /// Recognizes the "all models" weekly bucket even when the TUI capture dropped or duplicated a
@@ -906,7 +916,7 @@ extension ClaudeStatusProbe {
     }
 
     /// Levenshtein distance. Inputs here are short normalized model tokens, so the naive
-    /// single-row implementation is more than fast enough.
+    /// single-row implementation is more than fast enough for these quota labels.
     private static func editDistance(_ lhs: String, _ rhs: String) -> Int {
         let a = Array(lhs.unicodeScalars)
         let b = Array(rhs.unicodeScalars)
@@ -1125,9 +1135,8 @@ extension ClaudeStatusProbe {
               let month = target.month,
               let day = target.day,
               let hour = target.hour,
-              let minute = target.minute
-        else { return [] }
-        guard let firstApproximation = calendar.date(from: target) else { return [] }
+              let minute = target.minute,
+              let firstApproximation = calendar.date(from: target) else { return [] }
         let approximationComponents = calendar.dateComponents(
             [.year, .month, .day, .hour, .minute, .second],
             from: firstApproximation)
@@ -1244,7 +1253,7 @@ extension ClaudeStatusProbe {
     private static func extractLoginMethod(text: String) -> String? {
         guard !text.isEmpty else { return nil }
         if let explicit = self.extractFirst(pattern: #"(?i)login\s+method:\s*(.+)"#, text: text) {
-            return ClaudePlan.cliCompatibilityLoginMethod(self.cleanPlan(explicit))
+            return ClaudePlan.cliCompatibilityLoginMethod(UsageFormatter.cleanPlanName(explicit))
         }
         // Capture any "Claude <...>" phrase (e.g., Max/Pro/Ultra/Team) to avoid future plan-name churn.
         // Strip any leading ANSI that may have survived (rare) before matching.
@@ -1259,9 +1268,8 @@ extension ClaudeStatusProbe {
                 guard let match,
                       match.numberOfRanges >= 2,
                       let r = Range(match.range(at: 1), in: text) else { return }
-                let raw = String(text[r])
-                let val = ClaudePlan.cliCompatibilityLoginMethod(Self.cleanPlan(raw)) ?? Self.cleanPlan(raw)
-                candidates.append(val)
+                let cleaned = UsageFormatter.cleanPlanName(String(text[r]))
+                candidates.append(ClaudePlan.cliCompatibilityLoginMethod(cleaned) ?? cleaned)
             }
         }
         if let plan = candidates.first(where: { cand in
@@ -1271,11 +1279,6 @@ extension ClaudeStatusProbe {
             return plan
         }
         return nil
-    }
-
-    /// Strips ANSI and stray bracketed codes like "[22m" that can survive CLI output.
-    private static func cleanPlan(_ text: String) -> String {
-        UsageFormatter.cleanPlanName(text)
     }
 
     private static func dumpIfNeeded(enabled: Bool, reason: String, usage: String, status: String?) {
@@ -1398,10 +1401,8 @@ extension ClaudeStatusProbe {
 
     static func probeWorkingDirectoryURL() -> URL {
         let fm = FileManager.default
-        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-        let dir = base
-            .appendingPathComponent("CodexBar", isDirectory: true)
-            .appendingPathComponent("ClaudeProbe", isDirectory: true)
+        let dir = self.dedicatedProbeWorkingDirectoryURL()
+        guard self.isDedicatedProbeWorkingDirectory(dir) else { return fm.temporaryDirectory }
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             return dir
@@ -1410,8 +1411,34 @@ extension ClaudeStatusProbe {
         }
     }
 
+    /// CodexBar's own probe directory. `probeWorkingDirectoryURL()` falls back to the shared temporary directory when
+    /// it cannot be created; only this directory may have Claude's workspace trust accepted on the user's behalf.
+    static func dedicatedProbeWorkingDirectoryURL() -> URL {
+        #if DEBUG
+        if let override = self.dedicatedProbeDirectoryOverrideForTesting {
+            return override
+        }
+        #endif
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        return base
+            .appendingPathComponent("CodexBar", isDirectory: true)
+            .appendingPathComponent("ClaudeProbe", isDirectory: true)
+    }
+
+    static func isDedicatedProbeWorkingDirectory(_ directory: URL) -> Bool {
+        let expected = self.dedicatedProbeWorkingDirectoryURL().standardizedFileURL
+        let parent = expected.deletingLastPathComponent()
+        let unredirected = parent.deletingLastPathComponent().resolvingSymlinksInPath()
+            .appendingPathComponent(parent.lastPathComponent, isDirectory: true)
+            .appendingPathComponent(expected.lastPathComponent, isDirectory: true)
+        return directory.standardizedFileURL.path == expected.path
+            && expected.resolvingSymlinksInPath().path == unredirected.path
+    }
+
     static func preparedProbeWorkingDirectoryURL() -> URL {
         let directory = self.probeWorkingDirectoryURL()
+        guard self.isDedicatedProbeWorkingDirectory(directory) else { return directory }
         do {
             try self.prepareProbeWorkingDirectory(at: directory)
         } catch {
@@ -1456,19 +1483,12 @@ extension ClaudeStatusProbe {
         timeout: TimeInterval,
         environment: [String: String]) async throws -> String
     {
-        let stopOnSubstrings = subcommand == "/usage"
-            ? [
-                "Failed to load usage data",
-                "failed to load usage data",
-                "Failedto loadusagedata",
-                "failedtoloadusagedata",
-            ]
-            : []
+        let stopOnSubstrings = subcommand == "/usage" ? ["Failed to load usage data"] : []
         let idleTimeout: TimeInterval? = subcommand == "/usage" ? nil : 3.0
         let sendEnterEvery: TimeInterval? = subcommand == "/usage" ? 0.8 : nil
         let stopWhenNormalized: (@Sendable (String) -> Bool)? = subcommand == "/usage"
             ? { @Sendable normalizedScan in
-                Self.usageCaptureHasSessionValue(normalizedScan)
+                Self.usageCaptureIsComplete(normalizedScan)
                     || Self.usageCaptureHasSubscriptionNotice(normalizedScan)
             }
             : nil
@@ -1484,10 +1504,7 @@ extension ClaudeStatusProbe {
                 stopWhenNormalized: stopWhenNormalized,
                 settleAfterStop: subcommand == "/usage" ? 2.0 : 0.25,
                 sendEnterEvery: sendEnterEvery)
-        } catch ClaudeCLISession.SessionError.processExited {
-            await ClaudeCLISession.current.reset()
-            throw ClaudeStatusProbeError.timedOut
-        } catch ClaudeCLISession.SessionError.timedOut {
+        } catch ClaudeCLISession.SessionError.processExited, ClaudeCLISession.SessionError.timedOut {
             await ClaudeCLISession.current.reset()
             throw ClaudeStatusProbeError.timedOut
         } catch ClaudeCLISession.SessionError.launchFailed(_) {
@@ -1498,9 +1515,21 @@ extension ClaudeStatusProbe {
         }
     }
 
-    private static func usageCaptureHasSessionValue(_ normalizedText: String) -> Bool {
-        guard let labelRange = normalizedText.range(of: "currentsession") else { return false }
-        let tail = normalizedText[labelRange.upperBound...]
+    static func usageCaptureIsComplete(_ normalizedText: String) -> Bool {
+        // The CLI can show session quotas while its scoped weekly rows are still refreshing.
+        !normalizedText.contains("refreshing…esctocancel")
+            && !normalizedText.contains("refreshing...esctocancel")
+            && self.usageCaptureHasQuotaValue(normalizedText)
+    }
+
+    /// Plans without a five-hour session window start the quota rows at the weekly limit.
+    static func usageCaptureHasQuotaValue(_ normalizedText: String) -> Bool {
+        let insightsStart = normalizedText.range(of: "what'scontributingtoyourlimitsusage?")?.lowerBound
+            ?? normalizedText.endIndex
+        let quotaText = normalizedText[..<insightsStart]
+        guard let labelRange = quotaText.range(of: "currentsession") ?? quotaText.range(of: "currentweek")
+        else { return false }
+        let tail = quotaText[labelRange.upperBound...]
         return tail.range(of: #"[0-9]{1,3}(?:\.[0-9]+)?%"#, options: .regularExpression) != nil
     }
 

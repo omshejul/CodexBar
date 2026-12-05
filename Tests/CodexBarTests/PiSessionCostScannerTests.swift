@@ -426,14 +426,6 @@ struct PiSessionCostScannerTests {
             now: day,
             options: cachedOptions)
         #expect(firstReport.data.first?.totalTokens == 15)
-        var releasedCache = PiSessionCostCacheIO.load(cacheRoot: env.cacheRoot)
-        releasedCache.pricingKey = CostUsagePricingKey.codex(
-            modelsDevArtifact: ModelsDevCache.load(now: day, cacheRoot: env.cacheRoot).artifact,
-            formulaVersion: 2,
-            parserHash: CodexParserHash.value,
-            modelsDevProviderIDs: CostUsagePricing.codexModelsDevProviderIDs.union(
-                Set(CostUsagePricing.claudeFirstPartyModelsDevProviderIDs)))
-        PiSessionCostCacheIO.save(cache: releasedCache, cacheRoot: env.cacheRoot)
 
         try secondContents.write(to: url, atomically: false, encoding: .utf8)
         try FileManager.default.setAttributes([.modificationDate: stableModifiedAt], ofItemAtPath: url.path)
@@ -683,8 +675,8 @@ struct PiSessionCostScannerTests {
         #expect(FileManager.default.fileExists(atPath: newCacheURL.path))
         let newCache = PiSessionCostCacheIO.load(cacheRoot: env.cacheRoot)
         let rebuilt = newCache.daysByProvider[UsageProvider.codex.rawValue]?[dayKey]?[model]
-        #expect(newCacheURL.lastPathComponent == "pi-sessions-v9.json")
-        #expect(newCache.version == 9)
+        #expect(newCacheURL.lastPathComponent == "pi-sessions-v10.json")
+        #expect(newCache.version == 10)
         #expect(rebuilt?.usageSampleCount == 1)
         #expect(rebuilt?.costSampleCount == 1)
         #expect(rebuilt?.costNanos == Int64((expectedCost * 1_000_000_000).rounded()))
@@ -794,7 +786,7 @@ struct PiSessionCostScannerTests {
 
         let newCache = PiSessionCostCacheIO.load(cacheRoot: env.cacheRoot)
         let rebuilt = newCache.daysByProvider[UsageProvider.codex.rawValue]?[dayKey]?[model]
-        #expect(newCache.version == 9)
+        #expect(newCache.version == 10)
         #expect(rebuilt?.costNanos == Int64((expectedCost * 1_000_000_000).rounded()))
     }
 }
