@@ -37,6 +37,8 @@ struct UsageMenuCardView: View {
             let percentStyle: PercentStyle
             var statusText: String?
             var resetText: String?
+            var weeklyResetDate: Date?
+            var weeklyResetDisplayStyle: ResetTimeDisplayStyle = .countdown
             var detailText: String?
             var dailyTargetText: String?
             var detailLeftText: String?
@@ -94,6 +96,14 @@ struct UsageMenuCardView: View {
                 self.sessionEquivalentDetail = sessionEquivalentDetail
                 self.isSyntheticCreditLane = isSyntheticCreditLane
                 self.retainedMeasurementOverride = retainedMeasurementOverride
+            }
+
+            var popupResetText: String? {
+                guard let date = self.weeklyResetDate, let resetText = self.resetText else { return self.resetText }
+                let timestamp = date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+                return self.weeklyResetDisplayStyle == .countdown
+                    ? "\(resetText)\n\(timestamp)"
+                    : L("Resets %@", timestamp)
             }
 
             var percentLabel: String {

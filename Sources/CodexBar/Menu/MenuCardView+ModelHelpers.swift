@@ -470,6 +470,8 @@ extension UsageMenuCardView.Model {
             current.percentStyle == candidate.percentStyle &&
             (current.statusText == nil) == (candidate.statusText == nil) &&
             (current.resetText == nil) == (candidate.resetText == nil) &&
+            (current.weeklyResetDate == nil) == (candidate.weeklyResetDate == nil) &&
+            current.weeklyResetDisplayStyle == candidate.weeklyResetDisplayStyle &&
             (current.detailText == nil) == (candidate.detailText == nil) &&
             (candidateMetaText == nil || currentMetaText != nil) &&
             current.cardStyle == candidate.cardStyle

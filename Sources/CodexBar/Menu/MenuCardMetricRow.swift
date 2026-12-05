@@ -32,20 +32,25 @@ struct MetricRow: View {
                 MetricRowHeader(
                     title: self.title,
                     layoutTitle: self.title,
-                    resetText: self.compact ? nil : presentation.resetText,
-                    layoutResetText: self.compact ? nil : layoutPresentation.resetText,
+                    resetText: self.compact ? nil : self.metric.popupResetText,
+                    layoutResetText: self.compact ? nil : self.layoutMetric.popupResetText,
                     isHighlighted: self.isHighlighted,
                     percentText: self.metric.percentLabel,
                     layoutPercentText: self.layoutMetric.percentLabel)
-                UsageProgressBar(
-                    percent: self.metric.percent,
-                    tint: self.barTint,
-                    accessibilityLabel: self.metric.percentStyle.accessibilityLabel,
-                    pacePercent: self.metric.pacePercent,
-                    paceOnTop: self.metric.paceOnTop,
-                    warningMarkerPercents: self.metric.warningMarkerPercents,
-                    workdayMarkerPercents: self.metric.workdayMarkerPercents,
-                    workdayTickAppearance: self.metric.workdayTickAppearance)
+                VStack(spacing: 3) {
+                    UsageProgressBar(
+                        percent: self.metric.percent,
+                        tint: self.barTint,
+                        accessibilityLabel: self.metric.percentStyle.accessibilityLabel,
+                        pacePercent: self.metric.pacePercent,
+                        paceOnTop: self.metric.paceOnTop,
+                        warningMarkerPercents: self.metric.warningMarkerPercents,
+                        workdayMarkerPercents: self.metric.workdayMarkerPercents,
+                        workdayTickAppearance: self.metric.workdayTickAppearance)
+                    if !self.compact, let resetsAt = self.metric.weeklyResetDate {
+                        WeeklyResetBar(resetsAt: resetsAt)
+                    }
+                }
                 if !self.compact, let layoutMetaText = layoutPresentation.metaText {
                     self.layoutPreservingText(
                         presentation.metaText,
@@ -94,5 +99,31 @@ struct MetricRow: View {
                 }
             }
             .clipped()
+    }
+}
+
+struct WeeklyResetBar: View {
+    let resetsAt: Date
+    @Environment(\.menuItemHighlighted) private var isHighlighted
+
+    nonisolated static func remainingFraction(until reset: Date, at date: Date) -> Double {
+        (reset.timeIntervalSince(date) / (7 * 24 * 60 * 60)).clamped(to: 0...1)
+    }
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            let fraction = Self.remainingFraction(until: self.resetsAt, at: context.date)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(MenuHighlightStyle.progressTrack(self.isHighlighted))
+                    Capsule().fill(MenuHighlightStyle.secondary(self.isHighlighted))
+                        .frame(width: geometry.size.width * fraction)
+                }
+            }
+            .frame(height: 4)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L("%@: %@", L("Weekly"), L("reset_times_countdown")))
+            .accessibilityValue(UsageFormatter.resetCountdownDuration(from: self.resetsAt, now: context.date))
+        }
     }
 }

@@ -61,7 +61,7 @@ extension UsageMenuCardView.Model {
                 []
             }
 
-            return Metric(
+            var metric = Metric(
                 id: id,
                 title: title,
                 percent: Self.clamped(input.usageBarsShowUsed ? window.usedPercent : window.remainingPercent),
@@ -82,6 +82,11 @@ extension UsageMenuCardView.Model {
                     ? Self.sessionEquivalentDetail(input: input, weeklyWindow: window, weeklyWindowID: nil)
                     : nil,
                 isSyntheticCreditLane: lane == .monthly && window.windowMinutes == nil)
+            if lane == .weekly {
+                metric.weeklyResetDate = window.resetsAt
+                metric.weeklyResetDisplayStyle = input.resetTimeDisplayStyle
+            }
+            return metric
         }
     }
 

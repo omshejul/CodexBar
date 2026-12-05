@@ -133,8 +133,16 @@ struct MenuCardModelCodexProjectionTests {
         #expect(weekly.warningMarkerPercents.isEmpty)
         #expect(weekly.workdayMarkerPercents == [20.0, 40.0, 60.0, 80.0])
         #expect(weekly.workdayTickAppearance == .highContrast)
+        let date = try #require(snapshot.secondary?.resetsAt)
+        #expect(weekly.weeklyResetDate == date)
+        let timestamp = date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        #expect(weekly.popupResetText == weekly.resetText.map { "\($0)\n\(timestamp)" })
+        var clockMetric = weekly
+        clockMetric.weeklyResetDisplayStyle = .absolute
+        #expect(clockMetric.popupResetText == L("Resets %@", timestamp))
 
         let session = try #require(model.metrics.first { $0.id == "primary" })
+        #expect(session.weeklyResetDate == nil)
         #expect(session.warningMarkerPercents.isEmpty)
 
         let hiddenModel = makeModel(appearance: .hidden)
@@ -953,5 +961,17 @@ struct MenuCardModelCodexSparkVisibilityTests {
         #expect(!globalOffModel.metrics.contains { $0.id == "codex-spark-weekly" })
         #expect(!globalOffModel.metrics.contains { $0.id == "codex-other-limit" })
         #expect(globalOffModel.creditsText == nil)
+    }
+}
+
+extension MenuCardModelCodexProjectionTests {
+    @Test
+    func `weekly reset bar counts down over seven days`() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cases: [(Double, Double)] = [(192, 1), (168, 1), (111, 111.0 / 168), (84, 0.5), (0, 0), (-1, 0)]
+        for (hours, expected) in cases {
+            let reset = now.addingTimeInterval(hours * 3600)
+            #expect(WeeklyResetBar.remainingFraction(until: reset, at: now) == expected)
+        }
     }
 }
